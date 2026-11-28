@@ -1,0 +1,20 @@
+# Curated, versioned synonym dictionary.
+# exact   = interchangeable terms (used for BM25 query expansion)
+# related = broader/narrower or overlapping terms; NOT identical, never silently treated as equal
+version: 1
+groups:
+  - anchor: healthcare professional
+    exact: [HCP, health professional, health care professional]
+    related: [clinician, doctor, physician]
+  - anchor: adverse drug reaction
+    exact: [ADR, side effect]
+    related: [adverse event]
+  - anchor: prescribing information
+    exact: [PI]
+    related: [SmPC, package leaflet, label]
+  - anchor: anticoagulant
+    exact: []
+    related: [blood thinner]
+  - anchor: hemorrhage
+    exact: [haemorrhage]
+    related: [bleeding]

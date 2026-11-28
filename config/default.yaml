@@ -1,0 +1,6 @@
+# Starting hypotheses, not optima. Tune with the evaluation harness.
+chunking: {child_tokens: 256, parent_max_tokens: 1000, overlap_tokens: 32, min_chunk_tokens: 50, table_max_tokens: 400}
+retrieval: {top_k_dense: 30, top_k_bm25: 30, rrf_k: 60, weight_dense: 1.0, weight_bm25: 1.0}
+rerank: {model: BAAI/bge-reranker-base, candidates: 30, final_top_n: 5, min_rerank_score: null}
+context: {max_evidence_tokens: 3000}
+llm: {model: anthropic/claude-sonnet-5.5, temperature: 0.1, max_tokens: 600}
