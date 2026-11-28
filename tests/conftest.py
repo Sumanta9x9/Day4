@@ -86,8 +86,9 @@ class FakeReranker:
 class FakeLLM:
     """Scripted LLM. `reply` may be a str or a callable(messages)->str."""
 
-    def __init__(self, reply="Documented in the knowledge base: see [TEST-WARF-PI-002#3 Contraindications]."):
-        self.reply, self.calls = reply, []
+    def __init__(self, reply="Documented in the knowledge base: see [TEST-WARF-PI-002#3 Contraindications].",
+                 finish_reason="stop"):
+        self.reply, self.calls, self.finish_reason = reply, [], finish_reason
 
     def configured(self):
         return True
@@ -95,7 +96,7 @@ class FakeLLM:
     def stream(self, messages, temperature=0.1, max_tokens=600, usage=None):
         self.calls.append(messages)
         if usage is not None:
-            usage.update(prompt_tokens=321, completion_tokens=17)
+            usage.update(prompt_tokens=321, completion_tokens=17, finish_reason=self.finish_reason)
         text = self.reply(messages) if callable(self.reply) else self.reply
         for i in range(0, len(text), 12):
             yield text[i:i + 12]

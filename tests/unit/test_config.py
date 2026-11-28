@@ -18,7 +18,7 @@ def test_defaults_match_approved_plan():
     assert s.dense.model == "BAAI/bge-base-en-v1.5" and s.dense.batch_size == 32
     assert s.rerank.model == "BAAI/bge-reranker-base"
     assert s.llm.model == "anthropic/claude-sonnet-5.5"
-    assert s.llm.temperature == 0.1 and s.llm.max_tokens == 600
+    assert s.llm.temperature == 0.1 and s.llm.max_tokens == 900
     assert s.server.host == "127.0.0.1"
 
 

@@ -136,3 +136,14 @@ def test_near_dup_threshold_setting_controls_deduplication(make_pipeline):
         return sum("cool dry place" in e.text for e in p.retrieve(q).evidence)
 
     assert n_copies(0.95) == 2 and n_copies(0.8) == 1
+
+
+def test_truncated_generation_is_flagged_not_hidden(make_pipeline):
+    llm = FakeLLM("Documented in the knowledge base: contraindicated in active bleeding [TEST-WARF-PI-002#3 Contraindications] and also", finish_reason="length")
+    final = _run(make_pipeline(llm=llm), "What are the contraindications of warfarin?")[-1]
+    assert "truncated" in final["safety_flags"] and final["answer"].startswith("Documented")
+
+
+def test_normal_completion_is_not_flagged_truncated(make_pipeline):
+    final = _run(make_pipeline(), "What are the contraindications of warfarin?")[-1]
+    assert "truncated" not in final["safety_flags"]

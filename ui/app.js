@@ -253,6 +253,10 @@
       App.banner('info', 'Not enough evidence',
         'The documents do not contain enough information to answer this reliably. Treat the text below as incomplete and ask a clinician or pharmacist.');
     }
+    if ((d.safety_flags || []).indexOf('truncated') >= 0) {
+      App.banner('info', 'Answer may be cut off',
+        'The answer reached the length limit and may be incomplete. Ask a narrower question, or read the evidence panel for the full passages.');
+    }
     App.state.traceId = d.trace_id || null;
     const t = d.timings || {};
     const s = $('footer-stats');

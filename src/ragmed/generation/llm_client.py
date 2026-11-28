@@ -51,6 +51,9 @@ class OpenRouterClient:
                     usage["prompt_tokens"] = getattr(u, "prompt_tokens", None)
                     usage["completion_tokens"] = getattr(u, "completion_tokens", None)
                 for choice in getattr(chunk, "choices", None) or []:
+                    reason = getattr(choice, "finish_reason", None)
+                    if reason and usage is not None:
+                        usage["finish_reason"] = reason
                     text = getattr(choice.delta, "content", None)
                     if text:
                         yield text

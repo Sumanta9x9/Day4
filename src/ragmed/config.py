@@ -71,7 +71,7 @@ class LLM(BaseModel):
     model: str = "anthropic/claude-sonnet-5.5"
     base_url: str = "https://openrouter.ai/api/v1"
     temperature: float = 0.1
-    max_tokens: int = 600
+    max_tokens: int = 900
 
 
 class Server(BaseModel):

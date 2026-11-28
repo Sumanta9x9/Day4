@@ -196,6 +196,8 @@ class Pipeline:
                 return
 
             state["usage"] = (usage.get("prompt_tokens"), usage.get("completion_tokens"))
+            if usage.get("finish_reason") == "length":
+                flags.append("truncated")  # hit max_tokens: tell the user instead of hiding it
             answer = "".join(buf)
             v = validate_citations(answer, trace.evidence)
             if not v.ok:

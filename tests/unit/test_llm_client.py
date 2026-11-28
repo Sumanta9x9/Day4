@@ -10,7 +10,9 @@ class _Delta:
 
 
 class _Choice:
-    def __init__(self, c): self.delta = _Delta(c)
+    def __init__(self, c, finish=None):
+        self.delta = _Delta(c)
+        self.finish_reason = finish
 
 
 class _Chunk:
@@ -84,3 +86,16 @@ def test_usage_is_per_call_when_requests_interleave_on_one_client():
     next(ga); next(gb)
     list(gb); list(ga)
     assert ua == {"prompt_tokens": 1, "completion_tokens": 2} and ub == {"prompt_tokens": 3, "completion_tokens": 4}
+
+
+def test_finish_reason_is_captured_per_call():
+    class SDK:
+        def __init__(self): self.chat = self; self.completions = self
+        def create(self, **kw):
+            last = _Chunk("x")
+            last.choices = [_Choice("y", finish="length")]
+            return iter([_Chunk("x"), last, _Chunk(None, _Usage())])
+
+    usage = {}
+    assert list(_client(SDK()).stream([{"role": "user", "content": "hi"}], usage=usage)) == ["x", "y"]
+    assert usage["finish_reason"] == "length" and usage["completion_tokens"] == 7
