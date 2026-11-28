@@ -99,3 +99,15 @@ def test_finish_reason_is_captured_per_call():
     usage = {}
     assert list(_client(SDK()).stream([{"role": "user", "content": "hi"}], usage=usage)) == ["x", "y"]
     assert usage["finish_reason"] == "length" and usage["completion_tokens"] == 7
+
+
+def test_sdk_client_is_reused_across_calls_and_rebuilt_when_key_changes():
+    built = []
+    def factory(**kw):
+        built.append(kw["api_key"])
+        return FakeSDK(["a"])
+    keys = iter(["k1", "k1", "k2"])
+    c = OpenRouterClient("m", "https://x", api_key_provider=lambda: next(keys), client_factory=factory)
+    for _ in range(3):
+        list(c.stream([{"role": "user", "content": "hi"}]))
+    assert built == ["k1", "k2"]

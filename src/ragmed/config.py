@@ -78,6 +78,7 @@ class Server(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8000
     max_question_chars: int = 2000
+    inference_concurrency: int = 2  # concurrent model forward passes (small CPU: more just thrashes)
 
 
 class Paths(BaseModel):

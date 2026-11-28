@@ -36,11 +36,13 @@ class Metrics:
         self._total = 0
         self._emergencies = 0
 
-    def record(self, total_ms: float, ttft_ms: float | None, abstain: bool, emergency: bool) -> None:
+    def record(self, total_ms: float, ttft_ms: float | None, abstain: bool, emergency: bool,
+               tte_ms: float | None = None, tokens_per_s: float | None = None) -> None:
         with self._lock:
             self._total += 1
             self._emergencies += int(emergency)
-            self._rows.append({"ts": time.time(), "total": total_ms, "ttft": ttft_ms, "abstain": abstain})
+            self._rows.append({"ts": time.time(), "total": total_ms, "ttft": ttft_ms, "abstain": abstain,
+                               "tte": tte_ms, "tps": tokens_per_s})
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -48,11 +50,15 @@ class Metrics:
             total, emergencies = self._total, self._emergencies
         totals = [r["total"] for r in rows]
         ttfts = [r["ttft"] for r in rows if r["ttft"] is not None]
+        ttes = [r["tte"] for r in rows if r["tte"] is not None]
+        tps = [r["tps"] for r in rows if r["tps"] is not None]
         recent = [r for r in rows if r["ts"] >= time.time() - 60]
         return {
             "requests": total,
             "latency_ms": {"p50": _pct(totals, 50), "p95": _pct(totals, 95)},
             "ttft_ms": {"p50": _pct(ttfts, 50), "p95": _pct(ttfts, 95)},
+            "tte_ms": {"p50": _pct(ttes, 50), "p95": _pct(ttes, 95)},
+            "tokens_per_s": float(np.mean(tps)) if tps else None,
             "abstain_rate": (sum(r["abstain"] for r in rows) / len(rows)) if rows else 0.0,
             "emergency_count": emergencies,
             "throughput_qps": (len(recent) / 60.0) if recent else None,

@@ -69,6 +69,7 @@ def evaluate_retrieval(pipe: Pipeline, rows: list[dict]) -> dict:
     scored = {s: [] for s in SYSTEMS}
     stage = defaultdict(list)
     top1_answerable, top1_no_answer, rerank_rows = [], [], []
+    per_question_top1: list[dict] = []
     for row in rows:
         plan = plan_query(row["question"], pipe.known_drugs, pipe.synonyms)
         use_for_metrics = row["answerable"] and row["category"] not in NON_RETRIEVAL and row["relevant"]
@@ -88,6 +89,8 @@ def evaluate_retrieval(pipe: Pipeline, rows: list[dict]) -> dict:
             if trace.reranked:
                 top1 = trace.reranked[0][1]
                 (top1_answerable if row["answerable"] else top1_no_answer).append(top1)
+                per_question_top1.append({"id": row["id"], "category": row["category"],
+                                          "answerable": row["answerable"], "top1": top1})
             if use_for_metrics:
                 ranked = unique_anchors([c for c, _ in trace.reranked])
                 scored["hybrid+rerank"].append((row["category"], score_ranked(ranked, relevant_anchors(row))))
@@ -96,6 +99,7 @@ def evaluate_retrieval(pipe: Pipeline, rows: list[dict]) -> dict:
     thr = calibrate_threshold(top1_answerable, top1_no_answer, 0.05)
     desc = lambda v: {"n": len(v), "min": min(v), "median": float(np.median(v)), "max": max(v)} if v else None
     return {
+        "per_question_top1": per_question_top1,
         "systems": systems,
         "latency_ms": {k: {"mean": _mean(v), "p50": _pct(v, 50), "p95": _pct(v, 95)} for k, v in stage.items()},
         "calibration": {"answerable_top1": desc(top1_answerable), "no_answer_top1": desc(top1_no_answer),

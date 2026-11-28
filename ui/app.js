@@ -260,9 +260,39 @@
     App.state.traceId = d.trace_id || null;
     const t = d.timings || {};
     const s = $('footer-stats');
-    s.textContent = 'Total ' + ms(t.total) + ' | first token ' + ms(t.llm_ttft) + ' | trace ';
+    const cached = (d.safety_flags || []).indexOf('retrieval_cache_hit') >= 0;
+    s.textContent = 'Evidence ' + ms(t.evidence) + (cached ? ' (cached)' : '') + ' | first token ' + ms(t.llm_ttft) +
+      ' | total ' + ms(t.total) + (d.tokens_per_s ? ' | ' + fmt(d.tokens_per_s, 0) + ' tokens/s' : '') + ' | trace ';
     s.appendChild(el('code', null, d.trace_id || '-'));
+    App.renderBreakdown($('perf-breakdown'), t);
     $('answer-meta').hidden = false;
+  };
+
+  // "Where the time went": one row per stage, each with its value printed (not colour only).
+  App.renderBreakdown = function (host, t) {
+    host.textContent = '';
+    const total = t.total || 0;
+    if (!total) return;
+    const rows = [['Safety checks', t.safety], ['Dense search', t.dense], ['Keyword search', t.bm25], ['Fusion', t.fusion],
+      ['Rerank', t.rerank], ['Context build', t.context]];
+    if (t.llm_ttft !== undefined && t.evidence !== undefined) {
+      rows.push(['Wait for first token', Math.max(0, t.llm_ttft - t.evidence)]);
+      rows.push(['Generation', Math.max(0, total - t.llm_ttft)]);
+    }
+    const box = el('div', 'perf-rows');
+    rows.forEach(([label, v]) => {
+      if (v === undefined || v === null) return;
+      const row = el('div', 'perf-row');
+      row.appendChild(el('span', 'perf-label', label));
+      const track = el('span', 'perf-track');
+      const bar = el('span', 'perf-bar');
+      bar.style.width = Math.max(1, Math.min(100, (v / total) * 100)) + '%';
+      track.appendChild(bar);
+      row.appendChild(track);
+      row.appendChild(el('span', 'perf-val', ms(v)));
+      box.appendChild(row);
+    });
+    host.appendChild(box);
   };
 
   App.ask = async function () {
@@ -395,6 +425,7 @@
       host.appendChild(grid);
     }
     host.appendChild(App.liveCard(data && data.live));
+    host.appendChild(App.benchCard(data && data.load_test));
     if (ev && ev.wer_by_category) host.appendChild(App.werCard(ev.wer_by_category));
   };
 
@@ -407,7 +438,9 @@
     const rows = [
       ['Requests', fmt(live.requests, 0)],
       ['Latency p50 / p95', ms(lat.p50) + ' / ' + ms(lat.p95)],
+      ['Time to evidence p50 / p95', ms((live.tte_ms || {}).p50) + ' / ' + ms((live.tte_ms || {}).p95)],
       ['Time to first token p50 / p95', ms(tt.p50) + ' / ' + ms(tt.p95)],
+      ['Answer speed (tokens/s)', live.tokens_per_s === null || live.tokens_per_s === undefined ? '-' : fmt(live.tokens_per_s, 0)],
       ['Throughput', live.throughput_qps === null || live.throughput_qps === undefined ? '-' : fmt(live.throughput_qps, 2) + ' queries/s'],
       ['Abstain rate', live.abstain_rate === undefined ? '-' : fmt(live.abstain_rate * 100, 1) + '%'],
       ['Emergency detections', fmt(live.emergency_count, 0)],
@@ -427,6 +460,37 @@
     });
     t.appendChild(tb);
     card.appendChild(t);
+    return card;
+  };
+
+  // Targets agreed in the plan; shown with an icon AND words so status is never colour-only.
+  App.TARGETS = { ttftP50: 1500, ttftP95: 3000, qps: 10 };
+  App.status = function (ok) { return ok === null ? '-' : (ok ? '\u2714 Met' : '\u2716 Not met'); };
+
+  App.benchCard = function (bench) {
+    const card = el('div', 'card');
+    card.style.marginBottom = '24px';
+    card.appendChild(el('h3', 'chart-title', 'Load test: throughput and first-token latency'));
+    if (!bench || !bench.levels) {
+      card.appendChild(el('p', 'muted', 'No load test yet. Run: python -m eval.load_test --users 1,4,8'));
+      return card;
+    }
+    const e2e = bench.mode === 'end_to_end';
+    card.appendChild(el('p', 'note', (e2e ? 'End to end (includes the hosted LLM)' : 'Retrieval only (evidence ready, no LLM call)') +
+      ' | reranker ' + (bench.reranker || '-') + ' | ' + (bench.candidates || '-') + ' candidates'));
+    const t = el('table', 'kt bench');
+    const head = el('tr');
+    ['Users', 'Queries/s', e2e ? 'First token p50' : 'Evidence p50', e2e ? 'First token p95' : 'Evidence p95', 'Total p95', 'Target'].forEach((h) => head.appendChild(el('th', null, h)));
+    t.appendChild(head);
+    Object.keys(bench.levels).sort((a, b) => a - b).forEach((u) => {
+      const L = bench.levels[u], tt = L.ttft_ms || {}, tot = L.total_ms || {};
+      const ok = tt.p50 === undefined || tt.p50 === null ? null : (tt.p50 <= App.TARGETS.ttftP50 && tt.p95 <= App.TARGETS.ttftP95);
+      const tr = el('tr');
+      [u, fmt(L.queries_per_s, 2), ms(tt.p50), ms(tt.p95), ms(tot.p95), App.status(ok)].forEach((v) => tr.appendChild(el('td', null, String(v))));
+      t.appendChild(tr);
+    });
+    card.appendChild(t);
+    card.appendChild(el('p', 'note', 'Targets: first token p50 under ' + App.TARGETS.ttftP50 + ' ms and p95 under ' + App.TARGETS.ttftP95 + ' ms.'));
     return card;
   };
 
@@ -469,64 +533,149 @@
     }
   };
 
+  // ---- Settings tab: tweakable settings, each with a plain-language description and impact ----
+  App.AFFECTS = { quality: 'Answer quality', speed: 'Speed', cost: 'Cost', safety: 'Safety' };
+  App.GROUPS = [
+    ['Search', ['retrieval'], 'How the two searches find and merge passages.'],
+    ['Reranking', ['rerank'], 'How the best passages are picked and when the system declines to answer.'],
+    ['Prompt and answer', ['context', 'llm'], 'What the language model sees and how it writes.']
+  ];
+
+  function sliderStep(spec) {
+    if (spec.type === 'int') return (spec.max - spec.min) >= 1000 ? 50 : 1;
+    return (spec.max - spec.min) <= 1 ? 0.05 : 0.5;
+  }
+  function showVal(v) { return v === null || v === undefined ? 'off' : String(v); }
+
+  App.settingCard = function (path, spec, current, locked, inputs) {
+    const card = el('div', 'setting-card');
+    const head = el('div', 'setting-head');
+    const id = 'set-' + path.replace(/\./g, '-');
+    const lab = el('label', 'setting-label', spec.label);
+    lab.htmlFor = id;
+    head.appendChild(lab);
+    const tags = el('span', 'setting-tags');
+    (spec.affects || []).forEach((a) => tags.appendChild(el('span', 'aff', App.AFFECTS[a] || a)));
+    head.appendChild(tags);
+    const changed = el('span', 'tag edit changed-flag', 'changed');
+    head.appendChild(changed);
+    card.appendChild(head);
+    card.appendChild(el('p', 'setting-desc', spec.description));
+
+    const ctl = el('div', 'setting-ctl');
+    const num = document.createElement('input');
+    num.type = 'number'; num.id = id; num.min = spec.min; num.max = spec.max;
+    num.step = spec.type === 'int' ? '1' : 'any';
+    num.value = current === null || current === undefined ? '' : current;
+    if (spec.nullable) num.placeholder = 'off';
+    num.disabled = locked;
+    let slider = null;
+    if (!spec.nullable) {
+      slider = document.createElement('input');
+      slider.type = 'range'; slider.min = spec.min; slider.max = spec.max; slider.step = sliderStep(spec);
+      slider.value = num.value; slider.disabled = locked;
+      slider.setAttribute('aria-label', spec.label + ' slider');
+      slider.addEventListener('input', () => { num.value = slider.value; refresh(); });
+      ctl.appendChild(slider);
+    }
+    num.addEventListener('input', () => { if (slider && num.value !== '') slider.value = num.value; refresh(); });
+    ctl.appendChild(num);
+    const def = el('span', 'setting-default', 'Starting value: ' + showVal(spec.default));
+    ctl.appendChild(def);
+    const reset = el('button', 'btn btn-small', 'Use starting value');
+    reset.type = 'button'; reset.disabled = locked;
+    reset.addEventListener('click', () => {
+      num.value = spec.default === null || spec.default === undefined ? '' : spec.default;
+      if (slider && num.value !== '') slider.value = num.value;
+      refresh();
+    });
+    ctl.appendChild(reset);
+    card.appendChild(ctl);
+
+    const imp = el('p', 'setting-impact');
+    imp.appendChild(el('strong', null, 'What changes: '));
+    imp.appendChild(document.createTextNode(spec.impact));
+    card.appendChild(imp);
+
+    function refresh() {
+      const v = num.value.trim() === '' ? null : Number(num.value);
+      changed.hidden = v === spec.default || (v === null && (spec.default === null || spec.default === undefined));
+    }
+    refresh();
+    inputs.push({ path, inp: num, orig: current === undefined ? null : current, spec });
+    return card;
+  };
+
   App.renderSettings = function (host, cfg) {
-    const debug = !!cfg.debug_ui;
+    const locked = !!cfg.locked;
     const settings = cfg.settings || {};
-    const note = el('div', 'card');
-    note.style.marginBottom = '24px';
-    note.appendChild(el('p', null, debug
-      ? 'Query-time settings can be edited below. Index-time settings (chunking, dense, bm25, hnsw) are read-only because changing them requires re-ingesting the documents.'
-      : 'All settings are read-only. Index-time parameters need a re-ingest to change, and query-time editing is disabled on this server.'));
-    host.appendChild(note);
+    const editable = cfg.editable || {};
+    const intro = el('div', 'card');
+    intro.style.marginBottom = '20px';
+    intro.appendChild(el('p', null, locked
+      ? 'Settings are locked on this server, so they are shown but cannot be changed.'
+      : 'Tune how the system searches and answers. Each setting says what it does and what raising or lowering it may change. Changes apply at once to this running server and are lost when it restarts; to keep them, edit config/default.yaml.'));
+    const hash = el('p', 'note');
+    hash.appendChild(document.createTextNode('Current configuration id: '));
+    hash.appendChild(el('code', null, cfg.config_hash || '-'));
+    hash.appendChild(document.createTextNode(' (it is stored with every answer, so results can be traced to the settings used).'));
+    intro.appendChild(hash);
+    intro.appendChild(el('p', 'note', 'Settings affect answer quality and safety. Make one change at a time, then compare the answers and the evidence panel.'));
+    host.appendChild(intro);
 
     const inputs = [];
-    const flat = App.flatten(settings, '', []);
-    const stages = App.STAGES.concat(Object.keys(settings).filter((s) => App.STAGES.indexOf(s) < 0));
-    stages.forEach((stage) => {
-      const rows = flat.filter(([p]) => p.split('.')[0] === stage);
-      if (!rows.length) return;
+    App.GROUPS.forEach(([title, groups, blurb]) => {
+      const paths = Object.keys(editable).filter((p) => groups.indexOf(p.split('.')[0]) >= 0);
+      if (!paths.length) return;
       const g = el('div', 'card set-group');
-      g.appendChild(el('h3', null, stage));
-      rows.forEach(([path, val]) => {
-        const spec = debug && cfg.editable ? cfg.editable[path] : null;  // the server decides what is editable
-        const editable = !!spec;
-        const row = el('div', 'set-row');
-        if (editable) {
-          const id = 'set-' + path.replace(/\./g, '-');
-          const lab = el('label', null, path.slice(stage.length + 1));
-          lab.htmlFor = id;
-          row.appendChild(lab);
-          const inp = document.createElement('input');
-          inp.id = id;
-          inp.type = 'number';
-          inp.min = spec.min; inp.max = spec.max;
-          inp.step = spec.type === 'int' ? '1' : 'any';
-          inp.value = val === null || val === undefined ? '' : val;
-          if (spec.nullable) inp.placeholder = 'off (none)';
-          row.appendChild(inp);
-          row.appendChild(el('span', 'tag edit', 'editable'));
-          inputs.push({ path, inp, orig: val === undefined ? null : val, spec });
-        } else {
-          row.appendChild(el('span', 'k', path.slice(stage.length + 1)));
-          row.appendChild(el('span', 'v', typeof val === 'object' ? JSON.stringify(val) : String(val)));
-          row.appendChild(el('span', 'tag', 'read-only'));
-        }
-        g.appendChild(row);
+      g.appendChild(el('h3', null, title));
+      g.appendChild(el('p', 'note', blurb));
+      paths.forEach((path) => {
+        const [grp, key] = path.split('.');
+        g.appendChild(App.settingCard(path, editable[path], (settings[grp] || {})[key], locked, inputs));
       });
       host.appendChild(g);
     });
 
-    if (debug) {
-      const bar = el('div', 'apply-row');
-      const btn = el('button', 'btn btn-primary', 'Apply');
-      btn.type = 'button';
-      const out = el('div');
-      out.setAttribute('role', 'status');
-      btn.addEventListener('click', () => App.applyConfig(inputs, out, btn));
-      bar.appendChild(btn);
-      bar.appendChild(out);
-      host.appendChild(bar);
-    }
+    const bar = el('div', 'apply-row');
+    const apply = el('button', 'btn btn-primary', 'Apply changes');
+    apply.type = 'button'; apply.disabled = locked;
+    const resetAll = el('button', 'btn btn-ghost', 'Reset all to starting values');
+    resetAll.type = 'button'; resetAll.disabled = locked;
+    const out = el('div');
+    out.setAttribute('role', 'status');
+    apply.addEventListener('click', () => App.applyConfig(inputs, out, apply));
+    resetAll.addEventListener('click', () => App.resetConfig(out, resetAll));
+    bar.appendChild(apply); bar.appendChild(resetAll); bar.appendChild(out);
+    host.appendChild(bar);
+
+    // Everything that is not tweakable at run time (changing it needs a re-ingest or a restart).
+    const fixed = document.createElement('details');
+    fixed.className = 'card fixed-settings';
+    fixed.appendChild(el('summary', null, 'Fixed settings (need a re-ingest or restart to change)'));
+    const flat = App.flatten(settings, '', []).filter(([p]) => !editable[p]);
+    const t = el('table', 'kt');
+    const tb = el('tbody');
+    flat.forEach(([path, val]) => {
+      const tr = el('tr');
+      tr.appendChild(el('td', null, path));
+      tr.appendChild(el('td', null, typeof val === 'object' ? JSON.stringify(val) : String(val)));
+      tb.appendChild(tr);
+    });
+    t.appendChild(tb);
+    fixed.appendChild(t);
+    host.appendChild(fixed);
+  };
+
+  App.resetConfig = async function (out, btn) {
+    btn.disabled = true;
+    try {
+      const r = await App.getJson('/api/config/reset', { method: 'POST' });
+      if (r.ok) { await App.loadSettings(); const bar = document.querySelector('#settings-body .apply-row > div'); if (bar) App.showResult(bar, true, 'Reset to the starting values.'); }
+      else App.showResult(out, false, 'Could not reset (' + r.status + ').');
+    } catch (e) {
+      App.showResult(out, false, 'Could not reach the server.');
+    } finally { btn.disabled = false; }
   };
 
   App.applyConfig = async function (inputs, out, btn) {

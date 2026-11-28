@@ -1,12 +1,15 @@
 """End-to-end pipeline. Imports no web framework."""
 from __future__ import annotations
 
+import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterator
 
+from .concurrency import GatedEmbedder, GatedReranker, InferenceGate
 from .config import ROOT, Settings, load_settings
 from .generation.context import build_context
 from .generation.llm_client import LLMError, MissingApiKey
@@ -44,6 +47,7 @@ class RetrievalTrace:
     reranked: list[tuple[Chunk, float]] = field(default_factory=list)
     evidence: list[Evidence] = field(default_factory=list)
     timings: dict[str, float] = field(default_factory=dict)
+    cache_hit: bool = False
     abstain: str | None = None  # None | "abstain_no_evidence" | "abstain_low_score"
 
     def items(self) -> list[dict]:
@@ -70,6 +74,9 @@ class Pipeline:
         self.reranker, self.llm, self.count = reranker, llm, count_tokens
         self.synonyms, self.known_drugs = synonyms, known_drugs
         self.metrics = Metrics()
+        self._cache: OrderedDict[tuple, RetrievalTrace] = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self.cache_size = 256
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None, embedder=None, reranker=None, llm=None,
@@ -89,6 +96,9 @@ class Pipeline:
             from .generation.llm_client import OpenRouterClient
             llm = OpenRouterClient(s.llm.model, s.llm.base_url)
         count = count_tokens or getattr(embedder, "count_tokens", None) or (lambda t: len(t.split()))
+        if s.server.inference_concurrency > 0:
+            gate = InferenceGate(s.server.inference_concurrency)
+            embedder, reranker = GatedEmbedder(embedder, gate), GatedReranker(reranker, gate)
         bm25 = BM25Index(s.bm25)
         bm25.build(indexable(list(chunks.values())))
         store = ChromaStore(root / s.paths.chroma_dir, s.hnsw)
@@ -97,7 +107,30 @@ class Pipeline:
                    known_drug_aliases(list(chunks.values())))
 
     # ---- retrieval only (works without an LLM key) ----
+    def warm_up(self) -> None:
+        """Load models and prime caches so the first real request does not pay the cold start."""
+        self.retrieve("warm up")
+
     def retrieve(self, question: str, mode: str = "hybrid") -> RetrievalTrace:
+        key = (" ".join(question.split()), self.settings.config_hash(), mode)
+        if self.cache_size <= 0:
+            return self._retrieve_uncached(question, mode)
+        with self._cache_lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+        if hit is not None:
+            return replace(hit, timings={k: 0.0 for k in hit.timings}, cache_hit=True)
+        trace = self._retrieve_uncached(question, mode)
+        if self.cache_size <= 0:
+            return trace
+        with self._cache_lock:
+            self._cache[key] = trace
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        return trace
+
+    def _retrieve_uncached(self, question: str, mode: str) -> RetrievalTrace:
         s = self.settings
         plan = plan_query(question, self.known_drugs, self.synonyms)
         trace = RetrievalTrace(question=question, plan=plan)
@@ -129,13 +162,14 @@ class Pipeline:
         flags: list[str] = []
         timings: dict[str, float] = {}
         state = {"outcome": "error", "ttft": None, "abstain": False, "emergency": False, "n_hits": 0,
-                 "chunk_ids": [], "usage": (None, None)}
+                 "chunk_ids": [], "usage": (None, None), "tte": None, "tps": None}
 
         def final(answer, sufficient=True, citations=None):
             timings["total"] = _ms(t0)
             return {"type": "final", "answer": answer, "citations": citations or [], "evidence_sufficient": sufficient,
                     "safety_flags": flags, "timings": timings, "prompt_tokens": state["usage"][0],
-                    "completion_tokens": state["usage"][1], "trace_id": trace_id, "config_hash": s.config_hash()}
+                    "completion_tokens": state["usage"][1], "tokens_per_s": state["tps"], "trace_id": trace_id,
+                    "config_hash": s.config_hash()}
 
         try:
             q = question.strip()
@@ -168,6 +202,9 @@ class Pipeline:
                             "fusion": trace.timings.get("fusion_ms", 0.0), "rerank": trace.timings.get("rerank_ms", 0.0),
                             "context": trace.timings.get("context_ms", 0.0)})
             state["n_hits"], state["chunk_ids"] = len(trace.hits), [e.chunk_id for e in trace.evidence]
+            if trace.cache_hit:
+                flags.append("retrieval_cache_hit")
+            timings["evidence"] = state["tte"] = _ms(t0)  # time-to-evidence: when the UI can show passages
             yield {"type": "evidence", "items": trace.items()}
 
             if trace.abstain:
@@ -196,6 +233,9 @@ class Pipeline:
                 return
 
             state["usage"] = (usage.get("prompt_tokens"), usage.get("completion_tokens"))
+            gen_s = (_ms(t0) - (state["ttft"] or 0.0)) / 1000
+            if state["usage"][1] and state["ttft"] is not None and gen_s > 0:
+                state["tps"] = round(state["usage"][1] / gen_s, 1)
             if usage.get("finish_reason") == "length":
                 flags.append("truncated")  # hit max_tokens: tell the user instead of hiding it
             answer = "".join(buf)
@@ -211,7 +251,8 @@ class Pipeline:
             yield final(answer, sufficient=not v.insufficient, citations=cites)
         finally:
             total = _ms(t0)
-            self.metrics.record(total, state["ttft"], state["abstain"], state["emergency"])
+            self.metrics.record(total, state["ttft"], state["abstain"], state["emergency"],
+                                tte_ms=state["tte"], tokens_per_s=state["tps"])
             log_trace({"trace_id": trace_id, "question_hash": qhash, "question_len": qlen, "outcome": state["outcome"],
                        "flags": flags, "n_hits": state["n_hits"], "chunk_ids": state["chunk_ids"],
                        "timings": {**timings, "total": total}, "prompt_tokens": state["usage"][0],

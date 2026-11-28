@@ -39,6 +39,8 @@ def main(argv=None) -> int:
     ap.add_argument("--users", default="1,4,8")
     ap.add_argument("--requests", type=int, default=24)
     ap.add_argument("--generate", action="store_true")
+    ap.add_argument("--cache", action="store_true", help="allow the retrieval cache (default: off, to measure real work)")
+    ap.add_argument("--gate", type=int, default=None, help="override server.inference_concurrency")
     ap.add_argument("--reranker", default=None)
     ap.add_argument("--candidates", type=int, default=None)
     args = ap.parse_args(argv)
@@ -47,12 +49,17 @@ def main(argv=None) -> int:
         s.rerank.model = args.reranker
     if args.candidates:
         s.rerank.candidates = args.candidates
+    if args.gate is not None:
+        s.server.inference_concurrency = args.gate
     pipe = Pipeline.from_settings(s)
+    if not args.cache:
+        pipe.cache_size = 0
     qs = [r["question"] for r in load_dataset() if r["category"] not in ("emergency", "adversarial")]
     qs = (qs * (args.requests // len(qs) + 1))[: args.requests]
     pipe.retrieve(qs[0])  # warm-up (model load) excluded from timing
     out = {"mode": "end_to_end" if args.generate else "retrieval_only", "reranker": s.rerank.model,
-           "candidates": s.rerank.candidates, "levels": {}}
+           "candidates": s.rerank.candidates, "gate": s.server.inference_concurrency, "cache": args.cache,
+           "requests_per_level": args.requests, "levels": {}}
     for u in [int(x) for x in args.users.split(",")]:
         t0 = time.perf_counter()
         with ThreadPoolExecutor(max_workers=u) as ex:

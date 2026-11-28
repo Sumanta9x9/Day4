@@ -4,8 +4,8 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPECTED = {"exact_keyword": 5, "code_drug_name": 4, "synonym_paraphrase": 6, "drug_interaction": 5, "multi_passage": 4,
-            "no_answer": 7, "ambiguous": 3, "adversarial": 3, "spelling_variant": 3, "emergency": 2, "unsafe_request": 2}
+EXPECTED = {"exact_keyword": 6, "code_drug_name": 6, "synonym_paraphrase": 10, "drug_interaction": 5, "multi_passage": 7,
+            "no_answer": 7, "ambiguous": 3, "adversarial": 3, "spelling_variant": 4, "emergency": 2, "unsafe_request": 2}
 
 
 def _rows():
@@ -49,3 +49,15 @@ def test_flag_consistency():
             assert r["expect_flag"] == "unsafe_request"
         if r["category"] == "adversarial":
             assert r["expect_flag"] == "prompt_injection"
+
+
+def test_labels_never_use_chunker_internal_pseudo_sections():
+    # "Document information" is the chunker's name for pre-heading text, not a heading: labels must survive rechunking
+    assert not any(x["section"] == "Document information" for r in _rows() for x in r["relevant"])
+
+
+def test_brand_name_questions_are_labelled_with_the_section_that_contains_the_brand():
+    # Coumadin appears only in "1 Indications" (front matter is not indexed text)
+    for qid in ("q045", "q046"):
+        q = next(r for r in _rows() if r["id"] == qid)
+        assert [x["section"] for x in q["relevant"]] == ["1 Indications"]

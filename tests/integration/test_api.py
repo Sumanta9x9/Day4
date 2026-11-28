@@ -53,8 +53,27 @@ def test_config_never_exposes_secrets(client):
     assert j["debug_ui"] is False and j["settings"]["retrieval"]["rrf_k"] == 60 and j["config_hash"]
 
 
-def test_put_config_forbidden_unless_debug(client):
-    assert client.put("/api/config", json={"retrieval": {"top_k_dense": 10}}).status_code == 403
+def test_settings_are_editable_by_default_without_debug_mode(client):
+    assert client.get("/api/config").json()["locked"] is False
+    r = client.put("/api/config", json={"retrieval": {"top_k_dense": 15}})
+    assert r.status_code == 200 and r.json()["settings"]["retrieval"]["top_k_dense"] == 15
+
+
+def test_settings_can_be_locked_for_shared_deployments(client, monkeypatch):
+    monkeypatch.setenv("RAG_LOCK_SETTINGS", "1")
+    assert client.get("/api/config").json()["locked"] is True
+    assert client.put("/api/config", json={"retrieval": {"top_k_dense": 15}}).status_code == 403
+    assert client.post("/api/config/reset").status_code == 403
+
+
+def test_reset_restores_the_values_the_server_started_with(client):
+    before = client.get("/api/config").json()
+    client.put("/api/config", json={"retrieval": {"top_k_dense": 12}, "llm": {"temperature": 0.7}, "rerank": {"min_rerank_score": 0.4}})
+    changed = client.get("/api/config").json()
+    assert changed["config_hash"] != before["config_hash"]
+    r = client.post("/api/config/reset")
+    assert r.status_code == 200 and r.json()["config_hash"] == before["config_hash"]
+    assert r.json()["settings"]["rerank"]["min_rerank_score"] is None and r.json()["settings"]["llm"]["temperature"] == before["settings"]["llm"]["temperature"]
 
 
 def test_put_config_in_debug_applies_query_time_only(make_pipeline, project_root, monkeypatch):
@@ -197,6 +216,54 @@ def test_integer_settings_reject_fractions_and_store_ints(make_pipeline, project
 
 def test_config_exposes_server_defined_editable_fields(client):
     ed = client.get("/api/config").json()["editable"]
-    assert ed["rerank.min_rerank_score"] == {"type": "float", "min": 0, "max": 1, "nullable": True}
-    assert ed["retrieval.top_k_dense"] == {"type": "int", "min": 1, "max": 200, "nullable": False}
+    assert ed["rerank.min_rerank_score"]["nullable"] is True and ed["rerank.min_rerank_score"]["type"] == "float"
+    assert ed["retrieval.top_k_dense"]["type"] == "int" and ed["retrieval.top_k_dense"]["max"] == 200
     assert "rerank.model" not in ed and "chunking.child_tokens" not in ed
+
+
+def test_every_editable_setting_explains_itself_with_impact_and_default(client):
+    from ragmed.config import load_settings
+    j = client.get("/api/config").json()
+    start = load_settings()
+    assert len(j["editable"]) >= 11
+    for path, meta in j["editable"].items():
+        group, key = path.split(".")
+        assert len(meta["label"]) >= 3, path
+        assert len(meta["description"]) >= 40, path          # what it is
+        assert len(meta["impact"]) >= 40, path               # what raising / lowering it does
+        assert meta["affects"] and set(meta["affects"]) <= {"quality", "speed", "cost", "safety"}, path
+        assert meta["default"] == getattr(getattr(start, group), key), path
+
+
+def test_kpis_include_latest_load_test(client):
+    assert client.get("/api/kpis").json()["load_test"] is None
+    d = client.root / load_settings().paths.eval_reports
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "load_20250101_000000.json").write_text(json.dumps({"mode": "retrieval_only", "reranker": "r", "candidates": 15,
+        "levels": {"1": {"queries_per_s": 5.0, "ttft_ms": {"p50": 100, "p95": 150}}}}))
+    lt = client.get("/api/kpis").json()["load_test"]
+    assert lt["mode"] == "retrieval_only" and lt["levels"]["1"]["queries_per_s"] == 5.0
+
+
+def test_kpis_live_has_time_to_evidence_and_tokens_per_second(client):
+    client.post("/api/ask", json={"question": "What are the contraindications of warfarin?"})
+    live = client.get("/api/kpis").json()["live"]
+    assert live["tte_ms"]["p50"] is not None and "tokens_per_s" in live
+
+
+def test_server_warms_models_at_startup_and_survives_warmup_failure(make_pipeline, project_root):
+    from tests.integration.test_pipeline import CountingReranker
+    rr = CountingReranker()
+    pipe = make_pipeline(reranker=rr)
+    with _tc(create_app(pipeline=pipe, root=project_root, rate_limit_per_min=1000)):
+        pass
+    assert rr.calls >= 1
+
+    class Broken:
+        settings = load_settings(); chunks = {}
+        def warm_up(self): raise RuntimeError("model download failed")
+        class metrics:
+            @staticmethod
+            def snapshot(): return {}
+    with _tc(create_app(pipeline=Broken(), root=project_root, rate_limit_per_min=1000)) as c:
+        assert c.get("/api/health").status_code == 200

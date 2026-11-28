@@ -147,3 +147,54 @@ def test_truncated_generation_is_flagged_not_hidden(make_pipeline):
 def test_normal_completion_is_not_flagged_truncated(make_pipeline):
     final = _run(make_pipeline(), "What are the contraindications of warfarin?")[-1]
     assert "truncated" not in final["safety_flags"]
+
+
+class CountingReranker(FakeReranker):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def rerank(self, query, chunks, top_n):
+        self.calls += 1
+        return super().rerank(query, chunks, top_n)
+
+
+def test_retrieval_is_cached_per_normalised_question(make_pipeline):
+    rr = CountingReranker()
+    p = make_pipeline(reranker=rr)
+    _run(p, "What are the contraindications of warfarin?")
+    second = _run(p, "What are the   contraindications of warfarin?")[-1]
+    assert rr.calls == 1
+    assert "retrieval_cache_hit" in second["safety_flags"] and second["timings"]["rerank"] == 0.0
+
+
+def test_cache_is_bypassed_when_a_relevant_setting_changes(make_pipeline):
+    rr = CountingReranker()
+    p = make_pipeline(reranker=rr)
+    _run(p, "What are the contraindications of warfarin?")
+    p.settings.rerank.final_top_n = 3
+    _run(p, "What are the contraindications of warfarin?")
+    assert rr.calls == 2
+
+
+def test_warm_up_loads_models_without_counting_as_a_request(make_pipeline):
+    rr = CountingReranker()
+    p = make_pipeline(reranker=rr)
+    p.warm_up()
+    assert rr.calls == 1 and p.metrics.snapshot()["requests"] == 0
+
+
+def test_final_reports_time_to_evidence_and_tokens_per_second(make_pipeline):
+    final = _run(make_pipeline(), "What are the contraindications of warfarin?")[-1]
+    t = final["timings"]
+    assert 0 < t["evidence"] <= t["llm_ttft"] <= t["total"]
+    assert final["tokens_per_s"] is None or final["tokens_per_s"] > 0
+
+
+def test_cache_can_be_disabled_for_honest_benchmarks(make_pipeline):
+    rr = CountingReranker()
+    p = make_pipeline(reranker=rr)
+    p.cache_size = 0
+    _run(p, "What are the contraindications of warfarin?")
+    _run(p, "What are the contraindications of warfarin?")
+    assert rr.calls == 2

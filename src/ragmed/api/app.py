@@ -40,6 +40,75 @@ EDITABLE: dict[str, dict[str, tuple]] = {
 }
 
 
+# Plain-language help shown next to each setting in the UI: (label, what it is, what changing it does, what it affects).
+META: dict[str, tuple[str, str, str, list[str]]] = {
+    "retrieval.top_k_dense": (
+        "Meaning-search depth",
+        "How many passages the meaning-based (embedding) search returns before the two searches are merged.",
+        "Higher: more chances to find reworded matches, a little more noise and work. Lower: faster, but a relevant passage ranked low can be missed. Little effect while the knowledge base has only a few dozen passages.",
+        ["quality", "speed"]),
+    "retrieval.top_k_bm25": (
+        "Keyword-search depth",
+        "How many passages the exact-word (BM25) search returns before the two searches are merged.",
+        "Higher: catches more exact drug names and codes, but adds loosely related passages. Lower: faster and cleaner, but rarer exact matches can be missed.",
+        ["quality", "speed"]),
+    "retrieval.rrf_k": (
+        "Merge smoothing (RRF k)",
+        "A constant in the formula that merges the rankings from the two searches.",
+        "Lower: the top-ranked passages of each search dominate. Higher: a flatter, more even blend. Values from 10 to 100 made no reliable difference on the golden set, so leave this unless you are experimenting.",
+        ["quality"]),
+    "retrieval.weight_dense": (
+        "Meaning-search weight",
+        "How much the meaning-based search counts when the two searches are merged.",
+        "Higher: favours reworded questions and synonyms (for example 'allergic' finding 'hypersensitivity'). Lower: leans on exact words, which suits drug names and codes but misses rephrased questions.",
+        ["quality"]),
+    "retrieval.weight_bm25": (
+        "Keyword-search weight",
+        "How much the exact-word search counts when the two searches are merged.",
+        "Higher: favours exact names, codes and abbreviations, but common words add noise (on the one-document test set it scored below meaning-search alone). Lower: relies more on meaning, with a risk of confusing look-alike drug names.",
+        ["quality", "safety"]),
+    "retrieval.max_per_parent": (
+        "Max passages per section",
+        "How many passages from the same document section may reach the answer.",
+        "Higher: more depth from one section, but less variety. Lower: spreads evidence across sections, but may cut a long list in half.",
+        ["quality"]),
+    "retrieval.near_dup_threshold": (
+        "Near-duplicate cut-off",
+        "Word overlap above which two passages count as copies, so only one is kept (the newer version is preferred).",
+        "Lower: removes more near-copies, but can merge passages from different document versions that differ in one important detail. Higher: keeps more copies, which use up room in the answer.",
+        ["quality", "safety"]),
+    "rerank.candidates": (
+        "Passages re-scored",
+        "How many of the merged results the reranker re-scores one by one.",
+        "Higher: better chance the best passage is found, but reranking time grows with the number of passages. In testing, 15 matched 30, 10 lost some recall, and 5 was clearly worse.",
+        ["quality", "speed"]),
+    "rerank.final_top_n": (
+        "Passages sent to the model",
+        "How many top passages are put in front of the language model.",
+        "Higher: more context for multi-part answers, but a longer prompt (slower first token, higher cost) and more room for distraction. Lower: faster and more focused, but a second supporting section may be left out.",
+        ["quality", "speed", "cost"]),
+    "rerank.min_rerank_score": (
+        "Refuse-below score (empty = off)",
+        "If the best passage scores below this, the system answers 'insufficient evidence' without calling the model.",
+        "Higher: more refusals, which guards against unsupported answers but also refuses answerable questions. Empty: no score-based refusal. Scores depend on the reranker model and are not calibrated yet, so a value like 0.5 has no portable meaning.",
+        ["safety", "quality", "cost"]),
+    "context.max_evidence_tokens": (
+        "Evidence budget (tokens)",
+        "The maximum size of the evidence text placed in the prompt.",
+        "Higher: whole sections can pass through, but the prompt gets longer (slower first token, higher cost). Lower: shorter prompts, but long sections are replaced by smaller pieces or cut.",
+        ["quality", "speed", "cost"]),
+    "llm.temperature": (
+        "Answer randomness",
+        "How varied the model's wording is.",
+        "Keep it low for grounded answers. Higher: more varied wording and a higher risk of straying from the evidence. 0 gives the most repeatable answers.",
+        ["safety", "quality"]),
+    "llm.max_tokens": (
+        "Answer length limit (tokens)",
+        "The maximum length of the generated answer.",
+        "Lower: shorter and cheaper answers that may be cut off (the UI then shows 'Answer may be cut off'). Higher: room for long lists; cost rises only if the model actually writes more.",
+        ["cost", "quality"]),
+}
+
 INT_FIELDS = {"top_k_dense", "top_k_bm25", "rrf_k", "max_per_parent", "candidates", "final_top_n",
               "max_evidence_tokens", "max_tokens"}
 NULLABLE = {"min_rerank_score"}
@@ -53,9 +122,24 @@ def _hostname(value: str) -> str:
     return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
 
 
-def _editable_view() -> dict:
-    return {f"{g}.{k}": {"type": "int" if k in INT_FIELDS else "float", "min": lo, "max": hi, "nullable": k in NULLABLE}
-            for g, fields in EDITABLE.items() for k, (lo, hi) in fields.items()}
+def _locked() -> bool:
+    return os.environ.get("RAG_LOCK_SETTINGS") == "1"
+
+
+def _snapshot(settings: Settings) -> dict[str, object]:
+    return {f"{g}.{k}": getattr(getattr(settings, g), k) for g, fields in EDITABLE.items() for k in fields}
+
+
+def _editable_view(startup: dict) -> dict:
+    out = {}
+    for g, fields in EDITABLE.items():
+        for k, (lo, hi) in fields.items():
+            path = f"{g}.{k}"
+            label, description, impact, affects = META[path]
+            out[path] = {"type": "int" if k in INT_FIELDS else "float", "min": lo, "max": hi, "nullable": k in NULLABLE,
+                         "label": label, "description": description, "impact": impact, "affects": affects,
+                         "default": startup.get(path)}
+    return out
 
 
 class AskRequest(BaseModel):
@@ -77,9 +161,9 @@ def _sse(event: dict) -> str:
     return f"event: {event['type']}\ndata: {json.dumps(payload)}\n\n"
 
 
-def _config_view(settings: Settings) -> dict:
-    return {"debug_ui": _debug(), "config_hash": settings.config_hash(),
-            "settings": settings.model_dump(exclude={"paths"}), "editable": _editable_view()}
+def _config_view(settings: Settings, startup: dict) -> dict:
+    return {"debug_ui": _debug(), "locked": _locked(), "config_hash": settings.config_hash(),
+            "settings": settings.model_dump(exclude={"paths"}), "editable": _editable_view(startup)}
 
 
 def _validate_patch(patch: dict) -> dict[str, dict]:
@@ -120,7 +204,15 @@ def create_app(pipeline=None, settings: Settings | None = None, root: Path | Non
                 app.state.pipeline = Pipeline.from_settings(base_settings, root=root)
             except IndexNotBuilt:
                 log.warning("index not built; /api/ask returns 503 until ingest is run")
+        warm = getattr(app.state.pipeline, "warm_up", None)
+        if warm:
+            try:
+                warm()  # first user must not pay model load / cold caches
+            except Exception as exc:
+                log.warning("warm-up failed: %s", type(exc).__name__)
         yield
+
+    startup_values = _snapshot(base_settings)  # what "Reset to defaults" restores
 
     app = FastAPI(title="ragmed", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.pipeline = pipeline
@@ -194,18 +286,28 @@ def create_app(pipeline=None, settings: Settings | None = None, root: Path | Non
 
     @app.get("/api/config")
     def get_config():
-        return _config_view(current_settings())
+        return _config_view(current_settings(), startup_values)
 
     @app.put("/api/config")
     def put_config(patch: dict = Body(...)):
-        if not _debug():
-            raise HTTPException(403, "Config editing is disabled. Start with RAG_DEBUG_UI=1 to enable it.")
+        if _locked():
+            raise HTTPException(403, "Settings are locked on this server (RAG_LOCK_SETTINGS=1).")
         clean = _validate_patch(patch)
         s = current_settings()
         for group, vals in clean.items():
             for k, v in vals.items():
                 setattr(getattr(s, group), k, v)
-        return _config_view(s)
+        return _config_view(s, startup_values)
+
+    @app.post("/api/config/reset")
+    def reset_config():
+        if _locked():
+            raise HTTPException(403, "Settings are locked on this server (RAG_LOCK_SETTINGS=1).")
+        s = current_settings()
+        for path, value in startup_values.items():
+            group, key = path.split(".")
+            setattr(getattr(s, group), key, value)
+        return _config_view(s, startup_values)
 
     @app.post("/api/ingest")
     def reingest():
@@ -261,13 +363,17 @@ def create_app(pipeline=None, settings: Settings | None = None, root: Path | Non
             ev = {"ts": r.get("ts"), "reranker": r.get("reranker"), "rerank_candidates": r.get("rerank_candidates"),
                   "systems": {n: {k: m.get(k) for k in keep} for n, m in r.get("systems", {}).items()},
                   "wer_by_category": r.get("wer_by_category") or (r.get("generation") or {}).get("wer_by_category") or {}}
+        loads = sorted((root / current_settings().paths.eval_reports).glob("load_*.json"))
+        load_test = json.loads(loads[-1].read_text(encoding="utf-8")) if loads else None
         p = app.state.pipeline
         snap = p.metrics.snapshot() if p is not None else {}
         live = {"requests": snap.get("requests", 0), "latency_ms": snap.get("latency_ms", {"p50": None, "p95": None}),
-                "ttft_ms": snap.get("ttft_ms", {"p50": None, "p95": None}), "abstain_rate": snap.get("abstain_rate", 0.0),
+                "ttft_ms": snap.get("ttft_ms", {"p50": None, "p95": None}),
+                "tte_ms": snap.get("tte_ms", {"p50": None, "p95": None}), "tokens_per_s": snap.get("tokens_per_s"),
+                "abstain_rate": snap.get("abstain_rate", 0.0),
                 "emergency_count": snap.get("emergency_count", 0), "feedback": feedback_counts(),
                 "throughput_qps": snap.get("throughput_qps")}
-        return {"eval": ev, "live": live}
+        return {"eval": ev, "live": live, "load_test": load_test}
 
     ui = ROOT / "ui"
     if ui.exists():

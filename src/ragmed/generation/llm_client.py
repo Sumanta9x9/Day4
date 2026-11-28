@@ -2,6 +2,8 @@
 environment and never stored on the instance, logged, or put in error text."""
 from __future__ import annotations
 
+import hashlib
+import threading
 from typing import Callable, Iterator
 
 from ..config import get_api_key
@@ -21,6 +23,9 @@ class OpenRouterClient:
         self.model, self.base_url = model, base_url
         self._provider = api_key_provider
         self._factory = client_factory
+        self._sdk = None
+        self._sdk_digest: str | None = None  # digest only: the raw key is never kept on the instance
+        self._sdk_lock = threading.Lock()
 
     def __repr__(self) -> str:
         return f"OpenRouterClient(model={self.model!r}, base_url={self.base_url!r})"
@@ -29,11 +34,18 @@ class OpenRouterClient:
         return bool(self._provider())
 
     def _make(self, key: str):
-        if self._factory:
-            return self._factory(api_key=key, base_url=self.base_url)
-        from openai import OpenAI
-
-        return OpenAI(api_key=key, base_url=self.base_url, timeout=60.0, max_retries=1)
+        """One pooled SDK client reused across requests (keeps the TLS connection alive);
+        rebuilt only if the key changes."""
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        with self._sdk_lock:
+            if self._sdk is None or self._sdk_digest != digest:
+                if self._factory:
+                    self._sdk = self._factory(api_key=key, base_url=self.base_url)
+                else:
+                    from openai import OpenAI
+                    self._sdk = OpenAI(api_key=key, base_url=self.base_url, timeout=60.0, max_retries=1)
+                self._sdk_digest = digest
+            return self._sdk
 
     def stream(self, messages: list[dict], temperature: float = 0.1, max_tokens: int = 600,
                usage: dict | None = None) -> Iterator[str]:

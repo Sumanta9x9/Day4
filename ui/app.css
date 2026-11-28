@@ -212,3 +212,34 @@ table.kt { width: 100%; border-collapse: separate; border-spacing: 0 6px; }
   .disclaimer { grid-column: 1 / -1; grid-row: 2; justify-self: start; }
   .chat-layout, .chat-layout.drawer-closed { grid-template-columns: minmax(0, 1fr) 340px; }
 }
+
+/* Where the time went */
+.perf { margin-top: 12px; max-width: 640px; }
+.perf-rows { display: grid; gap: 6px; }
+.perf-row { display: grid; grid-template-columns: 170px 1fr 84px; align-items: center; gap: 12px; font-size: .88rem; }
+.perf-label { color: var(--ink-soft); }
+.perf-track { background: var(--clay-2); border-radius: var(--r-pill); height: 12px; box-shadow: var(--shadow-press); overflow: hidden; }
+.perf-bar { display: block; height: 100%; background: var(--accent); border-radius: var(--r-pill); }
+.perf-val { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink); font-weight: 700; }
+table.bench th { text-align: left; color: var(--ink-soft); font-size: .8rem; padding: 4px 10px; }
+table.bench td { padding: 6px 10px; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .perf-bar { transition: none; } }
+
+/* Settings cards */
+.setting-card { padding: 16px 0; border-top: 2px solid var(--clay-2); }
+.setting-card:first-of-type { border-top: 0; }
+.setting-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.setting-label { font-weight: 800; font-size: 1.02rem; }
+.setting-tags { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.aff { font-size: .74rem; font-weight: 700; color: var(--ink); background: var(--clay-2); border-radius: var(--r-pill); padding: 2px 10px; box-shadow: var(--shadow-press); }
+.changed-flag[hidden] { display: none; }
+.setting-desc { margin: 6px 0 10px; color: var(--ink); max-width: 78ch; }
+.setting-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.setting-ctl input[type=range] { width: 220px; accent-color: var(--accent); }
+.setting-ctl input[type=number] { width: 120px; }
+.setting-default { color: var(--ink-soft); font-size: .88rem; }
+.setting-impact { margin: 10px 0 0; color: var(--ink-soft); font-size: .92rem; max-width: 78ch; }
+.setting-impact strong { color: var(--ink); }
+.fixed-settings { margin-top: 20px; }
+.fixed-settings summary { cursor: pointer; font-weight: 700; }
+.apply-row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin: 20px 0; }
