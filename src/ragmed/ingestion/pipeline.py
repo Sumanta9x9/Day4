@@ -33,6 +33,14 @@ def indexable(chunks: list[Chunk]) -> list[Chunk]:
     return [c for c in chunks if c.chunk_type not in ("parent", "boilerplate")]
 
 
+def load_blocks(path: Path):
+    """File -> (blocks, metadata). Raises LoaderUnavailable for unsupported/unreadable types."""
+    if path.suffix.lower() in (".md", ".txt", ".markdown"):
+        cleaned = clean_markdown(path.read_text(encoding="utf-8"))
+        return parse_markdown(cleaned, path.name), extract_metadata(cleaned, path.name)
+    return load_document(path), extract_metadata("", path.name)
+
+
 def ingest(raw_dir: str | Path, settings: Settings, embedder, count_tokens: Callable[[str], int] | None = None,
            root: Path | None = None, scan: Callable[[str], list[str]] | None = None) -> IngestReport:
     root = Path(root) if root else ROOT
@@ -45,13 +53,7 @@ def ingest(raw_dir: str | Path, settings: Settings, embedder, count_tokens: Call
         if path.is_dir() or path.name.startswith("."):
             continue
         try:
-            if path.suffix.lower() in (".md", ".txt", ".markdown"):
-                cleaned = clean_markdown(path.read_text(encoding="utf-8"))
-                blocks = parse_markdown(cleaned, path.name)
-                meta = extract_metadata(cleaned, path.name)
-            else:
-                blocks = load_document(path)
-                meta = extract_metadata("", path.name)
+            blocks, meta = load_blocks(path)
         except LoaderUnavailable as e:
             report.warnings.append(f"{path.name}: skipped ({e})")
             continue
