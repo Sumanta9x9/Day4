@@ -48,6 +48,22 @@ def known_drug_names(chunks: list[Chunk]) -> set[str]:
     return names
 
 
+def known_drug_aliases(chunks: list[Chunk]) -> dict[str, str]:
+    """name (brand/generic/medicine, lowercase) -> canonical medicine name (lowercase)."""
+    out: dict[str, str] = {}
+    for c in chunks:
+        if not c.medicine_name:
+            continue
+        canon = c.medicine_name.lower()
+        for n in [c.medicine_name, c.generic_name, *c.brand_names]:
+            if not n:
+                continue
+            out[n.lower()] = canon
+            if " " in n.strip():
+                out.setdefault(n.split()[0].lower(), canon)
+    return out
+
+
 def _find(term: str, text: str) -> re.Match | None:
     return re.search(rf"(?<![\w-]){re.escape(term)}(?![\w-])", text, re.IGNORECASE)
 
@@ -61,13 +77,14 @@ def _detect_drugs(lower: str, known: set[str]) -> list[tuple[int, int, str]]:
     return spans
 
 
-def plan_query(q: str, known_drugs: set[str], synonyms: list[dict]) -> QueryPlan:
+def plan_query(q: str, known_drugs: "set[str] | dict[str, str]", synonyms: list[dict]) -> QueryPlan:
     normalized = " ".join(q.split())
     plan = QueryPlan(original=q, normalized=normalized)
     if not normalized:
         return plan
     lower = normalized.lower()
     known = {k.lower() for k in known_drugs}
+    alias = {k.lower(): v.lower() for k, v in known_drugs.items()} if isinstance(known_drugs, dict) else {}
 
     found = _detect_drugs(lower, known)
     singles = sorted(n for n in known if " " not in n)
@@ -81,8 +98,9 @@ def plan_query(q: str, known_drugs: set[str], synonyms: list[dict]) -> QueryPlan
             found.append((m.start(), m.end(), close[0]))
     found.sort()
     for _, _, name in found:
-        if name not in plan.drugs:
-            plan.drugs.append(name)
+        canon = alias.get(name, name)  # brand + generic of one drug count once
+        if canon not in plan.drugs:
+            plan.drugs.append(canon)
 
     dense = normalized
     for typo, fix in plan.corrections.items():

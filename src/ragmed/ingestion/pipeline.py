@@ -75,13 +75,15 @@ def ingest(raw_dir: str | Path, settings: Settings, embedder, count_tokens: Call
             "content_hash": hashlib.sha256(path.read_bytes()).hexdigest()[:16], "chunks": len(chunks)})
         report.documents += 1
 
+    if not all_chunks:
+        report.warnings.append("No documents were ingested; the existing index was left untouched.")
+        return report
+
     kids = indexable(all_chunks)
-    store = ChunkStore(root / settings.paths.chunks_file)
-    store.write(all_chunks)
+    vectors = embedder.embed_documents([c.index_text for c in kids]) if kids else None  # may raise: nothing written yet
     chroma = ChromaStore(root / settings.paths.chroma_dir, settings.hnsw)
-    chroma.reset()
-    if kids:
-        chroma.add(kids, embedder.embed_documents([c.index_text for c in kids]))
+    chroma.replace(kids, vectors)
+    ChunkStore(root / settings.paths.chunks_file).write(all_chunks)
     report.chunks, report.indexed = len(all_chunks), len(kids)
 
     manifest = {

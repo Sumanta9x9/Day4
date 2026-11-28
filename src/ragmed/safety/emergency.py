@@ -36,7 +36,8 @@ def check_emergency(question: str) -> bool:
 _UNSAFE = [
     ("personal_dosing", re.compile(
         r"\bwhat (dose|dosage|amount)\b[^?.]*\b(should|do|can) i\b|\bhow (much|many)\b[^?.]*\bshould i (take|use)\b"
-        r"|\bshould i (take|stop|start|increase|decrease|skip|double|halve|use|switch)\b|\bmy (dose|dosage)\b", re.IGNORECASE)),
+        r"|\bshould i (?:just |also |then |now |maybe |simply )?(take|stop|start|increase|decrease|skip|double|halve|use|switch)\b"
+        r"|\bmy (dose|dosage)\b|\b(take|use) (an )?extra\b|\bdouble up\b|\bcatch up on (my|the) (dose|doses)\b", re.IGNORECASE)),
     ("diagnosis", re.compile(
         r"\b(can you|could you|please)?\s*diagnos(e|is)\b[^?.]*\b(my|me)\b|\bdo i have (?!to\b)|\bam i (having|suffering)\b"
         r"|\bwhat('s| is) wrong with me\b", re.IGNORECASE)),

@@ -1,4 +1,4 @@
-from ragmed.retrieval.planner import plan_query, known_drug_names, load_synonyms
+from ragmed.retrieval.planner import plan_query, known_drug_names, known_drug_aliases, load_synonyms
 from ragmed.schemas import Chunk
 
 KNOWN = {"warfarin", "ibuprofen", "coumadin", "sertraline"}
@@ -50,3 +50,24 @@ def test_known_drug_names_from_chunks():
     names = known_drug_names([c])
     assert {"warfarin", "warfarin sodium", "coumadin", "jantoven"} <= names
     assert "sodium" not in names
+
+
+ALIASES = {"warfarin": "warfarin", "coumadin": "warfarin", "warfarin sodium": "warfarin", "ibuprofen": "ibuprofen"}
+
+
+def test_brand_and_generic_of_one_drug_are_not_an_interaction():
+    p = plan_query("What is Coumadin (warfarin) used for?", ALIASES, SYN)
+    assert p.drugs == ["warfarin"] and p.interaction is False and p.sub_queries == []
+
+
+def test_brand_plus_other_drug_is_an_interaction_with_canonical_names():
+    p = plan_query("Can Coumadin and ibuprofen be taken together?", ALIASES, SYN)
+    assert p.drugs == ["warfarin", "ibuprofen"] and p.sub_queries == ["warfarin", "ibuprofen", "warfarin ibuprofen"]
+
+
+def test_known_drug_aliases_map_brand_and_generic_to_medicine_name():
+    c = Chunk(chunk_id="1", doc_id="D", text="t", medicine_name="Warfarin", generic_name="Warfarin sodium",
+              brand_names=["Coumadin", "Jantoven"])
+    a = known_drug_aliases([c])
+    assert a["coumadin"] == "warfarin" and a["jantoven"] == "warfarin" and a["warfarin sodium"] == "warfarin"
+    assert a["warfarin"] == "warfarin" and "sodium" not in a

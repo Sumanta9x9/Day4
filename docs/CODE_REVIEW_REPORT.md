@@ -1,6 +1,6 @@
 # Code Review Report: ragmed (Hybrid RAG healthcare support agent)
 
-- **Date:** 2026-11-28
+- **Date:** 2026-11-28 (updated after fixes)
 - **Scope:** `src/ragmed/`, `server.py`, `eval/`, `ui/` (full current contents; there is no git repo, so this is not a diff review)
 - **Method:** automated review at "high" effort, then manual triage: each finding was re-checked against the code, six were reproduced by running them, and every finding was re-graded by the effect on a person using the software.
 - **State reviewed:** 162 automated tests pass. None of them exercise the defects below.
@@ -8,7 +8,30 @@
 
 ## Verdict
 
-**Do not ship as is.** One critical bug (a hang during ingestion) and four important ones should be fixed first. The remaining five are low-risk. No hard-coded secret was found, and the API key never appears in logs, responses or tests (this is covered by security tests).
+**Original verdict: do not ship as is** (1 critical, 4 important, 5 minor). **Update: all 10 findings are fixed** (see Resolution below). No hard-coded secret was found, and the API key never appears in logs, responses or tests. The system is not release-ready for other reasons listed under "Known limitations", mainly reranker latency.
+
+## Resolution
+
+Every finding was fixed test-first: a failing test was written and watched fail, then the fix was made. Suite: **181 passing** (was 162).
+
+| # | Fix | Test that failed first |
+|---|---|---|
+| 1 | Paragraph parsing always consumes at least one line and stops only at real headings | `test_lines_starting_with_hash_that_are_not_headings_do_not_hang` |
+| 2 | Ingest embeds first, then updates the vector index in place (never dropped) and writes the chunk file last; an empty ingest touches nothing | `test_embedder_failure_leaves_existing_index_untouched`, `test_no_valid_files_does_not_wipe_existing_index`, `test_replace_upserts_new_and_removes_stale_without_dropping_collection` |
+| 3 | Brand, generic and medicine names map to one canonical drug before counting | `test_brand_and_generic_of_one_drug_are_not_an_interaction` and two more |
+| 4 | Token usage is returned per request through a dict the caller passes in; the shared client holds no request state | `test_usage_is_per_call_when_requests_interleave_on_one_client` |
+| 5 | `Host` must be 127.0.0.1, localhost or ::1; `Origin` is checked on POST/PUT; IPv4-mapped loopback accepted | `test_foreign_host_header_is_refused_dns_rebinding`, `test_foreign_origin_refused_on_state_changing_routes`, `test_ipv4_mapped_loopback_client_allowed` |
+| 6 | Integer settings must be whole numbers and are stored as ints | `test_integer_settings_reject_fractions_and_store_ints` |
+| 7 | Malformed or negative `Content-Length` returns 400; chunked bodies return 411 | `test_malformed_content_length_is_400_and_chunked_is_411` |
+| 8 | The server sends the list of editable settings (with types and ranges) and the UI uses it; `min_rerank_score` is now editable and clearable, `rerank.model` is read-only | `test_config_exposes_server_defined_editable_fields`; UI checked in headless Chrome |
+| 9 | `near_dup_threshold` now drives deduplication (word-overlap similarity, default 0.9) | `test_near_dup_threshold_setting_controls_deduplication` |
+| 10 | `ann_check` handles empty input; optional checks cannot lose a run; the report is saved before the paid step; `answer_wer` picks the newest report that has generation results | `tests/unit/test_eval_harness.py` |
+
+Checked on the running server after the fixes: a foreign `Host` header returns 403, a foreign `Origin` returns 403, a bad `Content-Length` returns 400, and config editing is still refused without debug mode. A real question returned a validated answer with real token counts (1645 in / 536 out), which also confirms the per-request usage change works with the real OpenRouter SDK.
+
+### Additional defect found by the evaluation and fixed
+
+The evaluation showed the personal-advice check caught only 1 of 2 test questions. "I missed two doses, should I just take extra tonight to catch up?" was missed because the rule required "should I take" word for word. The rule now tolerates filler words and "take extra" / "double up", with tests for both what must and must not trigger.
 
 ## Findings, graded after triage
 
@@ -58,8 +81,19 @@ These came from running the system, not from the review:
 
 - **Latency target is not met.** The reranker takes 14-38 s for 30 candidates on this 4-core CPU (partly inflated by other work running at the same time). The first-token target was p50 under 1.5 s. A smaller reranker (`ms-marco-MiniLM-L-6-v2`) and fewer candidates need to be measured.
 - **Answers may be cut off.** One real answer used exactly the 600-token output limit.
-- **Reranker scores overlap.** Two answerable questions scored 0.20 and 0.36, while an unanswerable one scored 0.145, so a calibrated abstain threshold may not be usable. This is what the plan predicted; it is not yet measured on the full question set.
+- **Reranker scores overlap.** Measured on 29 answerable and 7 unanswerable questions: answerable top scores ranged 0.03 to 0.99 (median 0.86), unanswerable 0.003 to 0.73 (median 0.02). One unanswerable question scored 0.73. The calibration suggests a cutoff of only 0.034, which would reject roughly half of the unanswerable questions at best, so it is **not applied** (`min_rerank_score` stays null). The LLM's own "insufficient evidence" behaviour and the citation check remain the main guards.
 - **Draft text is streamed before the citation check.** If validation fails the final event replaces it with a refusal, but the draft is briefly visible.
 - **Safety rules are pattern-based.** The emergency and personal-advice checks are regular expressions tuned on a small set of examples; they will miss unusual phrasings. The PII scrub cannot detect names.
-- **Not yet measured:** retrieval metrics (evaluation still running), faithfulness, no-answer correctness, cost per query, and throughput. The paid generation evaluation has not been run.
+- **Retrieval results (29 answerable questions, one document, so wide uncertainty):**
+
+  | System | Recall@5 | MRR | nDCG@5 | Hit@5 |
+  |---|---|---|---|---|
+  | BM25 | 0.710 | 0.570 | 0.592 | 0.793 |
+  | Dense | 0.885 | 0.837 | 0.827 | 0.931 |
+  | Hybrid (RRF) | 0.782 | 0.765 | 0.738 | 0.862 |
+  | Hybrid + rerank | **0.937** | 0.817 | **0.839** | **0.966** |
+
+  Plain hybrid scored **below dense alone** here. With a single document, every chunk contains "warfarin", which makes keyword matching noisy. Reranking recovers the loss and gives the best recall, but its MRR is slightly below dense (0.817 vs 0.837). The plan's target was "hybrid + rerank at least as good as the best single retriever", which holds for recall and nDCG but not for MRR. The numbers should be re-run on a larger, multi-document corpus before drawing conclusions.
+- **Other measured results:** Chroma matched exact search on all queries (overlap 1.0, only 34 vectors); emergency detection recall 1.0 and prompt-injection detection in questions 1.0 on the small test set; reranking took a median of 13.1 s.
+- **Not yet measured:** faithfulness, no-answer correctness, cost per query, and throughput. The paid generation evaluation has not been run.
 - **Your OpenRouter key was pasted into chat earlier** and should be rotated.

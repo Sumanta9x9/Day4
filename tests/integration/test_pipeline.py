@@ -122,3 +122,17 @@ def test_live_metrics_snapshot_counts_requests(make_pipeline):
     snap = p.metrics.snapshot()
     assert snap["requests"] == 2 and snap["emergency_count"] == 1
     assert snap["latency_ms"]["p50"] is not None and snap["ttft_ms"]["p50"] is not None
+
+
+def test_near_dup_threshold_setting_controls_deduplication(make_pipeline):
+    a = "# A\n\n## 1 Storage note\n\nKeep tablets in a cool dry place away from light and moisture always.\n"
+    b = a.replace("tablets", "pills")
+    q = "keep tablets pills cool dry place light moisture always"
+
+    def n_copies(threshold):
+        s = load_settings()
+        s.retrieval.near_dup_threshold = threshold
+        p = make_pipeline(settings=s, extra_docs={"dupa.md": a, "dupb.md": b})
+        return sum("cool dry place" in e.text for e in p.retrieve(q).evidence)
+
+    assert n_copies(0.95) == 2 and n_copies(0.8) == 1

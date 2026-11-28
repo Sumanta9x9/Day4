@@ -75,10 +75,14 @@ def parse_markdown(text: str, source_file: str) -> list[Block]:
                 i += 1
             add("list", "\n".join(buf))
             continue
-        buf = []
-        while i < len(lines) and lines[i].strip() and not lines[i].lstrip().startswith(("#", "|", "- ", "* ")) \
-                and "╔" not in lines[i] and lines[i].strip() != "---":
-            buf.append(lines[i].strip())
+        buf = [stripped]  # the line that got us here is always consumed (guarantees progress)
+        i += 1
+        while i < len(lines):
+            nxt = lines[i].strip()
+            if (not nxt or nxt == "---" or "╔" in lines[i] or _HEADING.match(nxt)
+                    or nxt.startswith("|") or re.match(r"^[-*]\s+", nxt)):
+                break
+            buf.append(nxt)
             i += 1
         add("paragraph", "\n".join(buf))
     return blocks

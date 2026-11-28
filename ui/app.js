@@ -11,7 +11,6 @@
       ['hybrid', 'Hybrid', 'p-hybrid'],
       ['hybrid+rerank', 'Hybrid + rerank', 'p-rerank']
     ],
-    EDITABLE: /^(retrieval\.|rerank\.|context\.|llm\.temperature$|llm\.max_tokens$)/,
     STAGES: ['chunking', 'dense', 'bm25', 'hnsw', 'retrieval', 'rerank', 'context', 'llm']
   };
 
@@ -485,7 +484,8 @@
       const g = el('div', 'card set-group');
       g.appendChild(el('h3', null, stage));
       rows.forEach(([path, val]) => {
-        const editable = debug && App.EDITABLE.test(path) && (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string');
+        const spec = debug && cfg.editable ? cfg.editable[path] : null;  // the server decides what is editable
+        const editable = !!spec;
         const row = el('div', 'set-row');
         if (editable) {
           const id = 'set-' + path.replace(/\./g, '-');
@@ -494,12 +494,14 @@
           row.appendChild(lab);
           const inp = document.createElement('input');
           inp.id = id;
-          if (typeof val === 'boolean') { inp.type = 'checkbox'; inp.checked = val; inp.style.width = '24px'; inp.style.height = '24px'; }
-          else if (typeof val === 'number') { inp.type = 'number'; inp.step = 'any'; inp.value = val; }
-          else { inp.type = 'text'; inp.value = val; }
+          inp.type = 'number';
+          inp.min = spec.min; inp.max = spec.max;
+          inp.step = spec.type === 'int' ? '1' : 'any';
+          inp.value = val === null || val === undefined ? '' : val;
+          if (spec.nullable) inp.placeholder = 'off (none)';
           row.appendChild(inp);
           row.appendChild(el('span', 'tag edit', 'editable'));
-          inputs.push({ path, inp, orig: val });
+          inputs.push({ path, inp, orig: val === undefined ? null : val, spec });
         } else {
           row.appendChild(el('span', 'k', path.slice(stage.length + 1)));
           row.appendChild(el('span', 'v', typeof val === 'object' ? JSON.stringify(val) : String(val)));
@@ -525,13 +527,18 @@
 
   App.applyConfig = async function (inputs, out, btn) {
     const patch = {};
-    for (const { path, inp, orig } of inputs) {
+    for (const { path, inp, orig, spec } of inputs) {
       let v;
-      if (typeof orig === 'boolean') v = inp.checked;
-      else if (typeof orig === 'number') {
-        if (inp.value.trim() === '' || Number.isNaN(Number(inp.value))) { App.showResult(out, false, 'Enter a valid number for ' + path + '.'); return; }
+      if (inp.value.trim() === '') {
+        if (!spec.nullable) { App.showResult(out, false, 'Enter a number for ' + path + '.'); return; }
+        v = null;
+      } else {
         v = Number(inp.value);
-      } else v = inp.value;
+        if (Number.isNaN(v) || (spec.type === 'int' && !Number.isInteger(v))) {
+          App.showResult(out, false, 'Enter a ' + (spec.type === 'int' ? 'whole ' : '') + 'number for ' + path + '.'); return;
+        }
+        if (v < spec.min || v > spec.max) { App.showResult(out, false, path + ' must be between ' + spec.min + ' and ' + spec.max + '.'); return; }
+      }
       if (v === orig) continue;
       const parts = path.split('.');
       let cur = patch;
@@ -559,7 +566,7 @@
 
   // Refresh values after a successful apply without losing the result message.
   App.loadSettingsKeepResult = async function (out) {
-    const msg = out.textContent;
+    const msg = out.textContent.replace(/^(OK|Error): /, '');
     await App.loadSettings();
     const bar = document.querySelector('#settings-body .apply-row > div');
     if (bar) App.showResult(bar, true, msg);

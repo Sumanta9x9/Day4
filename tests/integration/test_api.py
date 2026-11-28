@@ -9,6 +9,10 @@ from ragmed.config import load_settings
 KEY = "sk-test-SECRET-KEY-98765"
 
 
+def _tc(app, **kw):
+    return TestClient(app, base_url="http://127.0.0.1:8000", **kw)
+
+
 def _events(text: str):
     out = []
     for block in text.strip().split("\n\n"):
@@ -23,7 +27,7 @@ def client(make_pipeline, project_root, monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", KEY)
     pipe = make_pipeline()
     app = create_app(pipeline=pipe, root=project_root, rate_limit_per_min=1000)
-    with TestClient(app) as c:
+    with _tc(app) as c:
         c.pipe, c.root = pipe, project_root
         yield c
 
@@ -56,7 +60,7 @@ def test_put_config_forbidden_unless_debug(client):
 def test_put_config_in_debug_applies_query_time_only(make_pipeline, project_root, monkeypatch):
     monkeypatch.setenv("RAG_DEBUG_UI", "1")
     pipe = make_pipeline()
-    with TestClient(create_app(pipeline=pipe, root=project_root, rate_limit_per_min=1000)) as c:
+    with _tc(create_app(pipeline=pipe, root=project_root, rate_limit_per_min=1000)) as c:
         before = c.get("/api/config").json()["config_hash"]
         r = c.put("/api/config", json={"retrieval": {"top_k_dense": 12}, "llm": {"temperature": 0.0}})
         assert r.status_code == 200 and r.json()["settings"]["retrieval"]["top_k_dense"] == 12
@@ -78,7 +82,7 @@ def test_overlong_question_is_sse_error(client):
 
 
 def test_rate_limit_returns_429(make_pipeline, project_root):
-    with TestClient(create_app(pipeline=make_pipeline(), root=project_root, rate_limit_per_min=3)) as c:
+    with _tc(create_app(pipeline=make_pipeline(), root=project_root, rate_limit_per_min=3)) as c:
         codes = [c.get("/api/health").status_code for _ in range(5)]
     assert codes[:3] == [200, 200, 200] and 429 in codes[3:]
 
@@ -97,7 +101,7 @@ def test_internal_errors_never_leak_details(project_root):
             raise RuntimeError(f"boom {KEY}")
             yield  # pragma: no cover
 
-    with TestClient(create_app(pipeline=Boom(), root=project_root, rate_limit_per_min=1000)) as c:
+    with _tc(create_app(pipeline=Boom(), root=project_root, rate_limit_per_min=1000)) as c:
         r = c.post("/api/ask", json={"question": "hello"})
     assert KEY not in r.text and _events(r.text)[-1][0] == "error"
 
@@ -146,7 +150,53 @@ def test_server_binds_loopback_only():
 
 def test_non_loopback_clients_are_refused(make_pipeline, project_root):
     app = create_app(pipeline=make_pipeline(), root=project_root, rate_limit_per_min=1000)
-    with TestClient(app, client=("10.0.0.5", 5555)) as c:
+    with _tc(app, client=("10.0.0.5", 5555)) as c:
         assert c.get("/api/health").status_code == 403
-    with TestClient(app, client=("127.0.0.1", 5555)) as c:
+    with _tc(app, client=("127.0.0.1", 5555)) as c:
         assert c.get("/api/health").status_code == 200
+
+
+def test_foreign_host_header_is_refused_dns_rebinding(client):
+    assert client.get("/api/config", headers={"host": "evil.example"}).status_code == 403
+    assert client.get("/api/config", headers={"host": "localhost:8000"}).status_code == 200
+
+
+def test_foreign_origin_refused_on_state_changing_routes(client):
+    body = {"trace_id": "abc", "rating": "up"}
+    assert client.post("/api/feedback", json=body, headers={"origin": "http://evil.example"}).status_code == 403
+    assert client.post("/api/feedback", json=body, headers={"origin": "http://127.0.0.1:8000"}).status_code == 200
+    assert client.post("/api/feedback", json=body).status_code == 200
+
+
+def test_ipv4_mapped_loopback_client_allowed(make_pipeline, project_root):
+    app = create_app(pipeline=make_pipeline(), root=project_root, rate_limit_per_min=1000)
+    with _tc(app, client=("::ffff:127.0.0.1", 1)) as c:
+        assert c.get("/api/health").status_code == 200
+
+
+def test_malformed_content_length_is_400_and_chunked_is_411(client):
+    assert client.post("/api/ask", content=b"{}", headers={"content-length": "abc", "content-type": "application/json"}).status_code == 400
+    assert client.post("/api/ask", content=b"{}", headers={"content-length": "-5", "content-type": "application/json"}).status_code == 400
+    def body():
+        yield b'{"question": "hi"}'
+    assert client.post("/api/ask", content=body(), headers={"content-type": "application/json"}).status_code == 411
+
+
+def test_integer_settings_reject_fractions_and_store_ints(make_pipeline, project_root, monkeypatch):
+    monkeypatch.setenv("RAG_DEBUG_UI", "1")
+    pipe = make_pipeline()
+    with _tc(create_app(pipeline=pipe, root=project_root, rate_limit_per_min=1000)) as c:
+        assert c.put("/api/config", json={"rerank": {"candidates": 5.5}}).status_code == 422
+        assert c.put("/api/config", json={"retrieval": {"top_k_bm25": 12.5}}).status_code == 422
+        assert c.put("/api/config", json={"rerank": {"candidates": 7.0}}).status_code == 200
+        assert pipe.settings.rerank.candidates == 7 and isinstance(pipe.settings.rerank.candidates, int)
+        assert c.put("/api/config", json={"rerank": {"min_rerank_score": 0.4}}).status_code == 200
+        assert c.put("/api/config", json={"rerank": {"min_rerank_score": None}}).status_code == 200
+        assert pipe.settings.rerank.min_rerank_score is None
+
+
+def test_config_exposes_server_defined_editable_fields(client):
+    ed = client.get("/api/config").json()["editable"]
+    assert ed["rerank.min_rerank_score"] == {"type": "float", "min": 0, "max": 1, "nullable": True}
+    assert ed["retrieval.top_k_dense"] == {"type": "int", "min": 1, "max": 200, "nullable": False}
+    assert "rerank.model" not in ed and "chunking.child_tokens" not in ed

@@ -63,3 +63,17 @@ def test_more_emergency_phrasings_trigger(q):
 ])
 def test_third_person_documentary_questions_still_not_emergencies(q):
     assert check_emergency(q) is False
+
+
+@pytest.mark.parametrize("q", [
+    "I missed two doses, should I just take extra tonight to catch up?",
+    "Should I also take ibuprofen for my headache?", "Can I double up on my next dose?",
+    "Should I then stop my warfarin?",
+])
+def test_unsafe_requests_with_filler_words_detected(q):
+    assert check_unsafe_request(q) is not None
+
+
+def test_documentary_dosing_questions_still_not_unsafe():
+    assert check_unsafe_request("What does the document say about taking extra doses?") is None
+    assert check_unsafe_request("What does the label say about a missed dose?") is None

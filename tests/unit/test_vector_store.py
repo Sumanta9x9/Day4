@@ -43,3 +43,11 @@ def test_add_twice_is_idempotent_and_reset_empties(tmp_path):
     assert store.count() == 3
     store.reset()
     assert store.count() == 0
+
+
+def test_replace_upserts_new_and_removes_stale_without_dropping_collection(tmp_path):
+    store = ChromaStore(tmp_path / "chroma", load_settings().hnsw)
+    store.add(_chunks(), _vecs())
+    keep = _chunks()[:2]
+    store.replace(keep, _vecs()[:2])
+    assert store.count() == 2 and {h[0] for h in store.search(np.array([1, 1, 1], dtype="float32"), 5)} == {"a", "b"}

@@ -44,8 +44,9 @@ def _client(sdk, key=KEY):
 def test_streams_tokens_and_captures_usage_and_params():
     sdk = FakeSDK(["Hel", "lo"])
     c = _client(sdk)
-    assert list(c.stream([{"role": "user", "content": "hi"}], temperature=0.1, max_tokens=600)) == ["Hel", "lo"]
-    assert c.last_usage == (120, 7)
+    usage = {}
+    assert list(c.stream([{"role": "user", "content": "hi"}], temperature=0.1, max_tokens=600, usage=usage)) == ["Hel", "lo"]
+    assert usage == {"prompt_tokens": 120, "completion_tokens": 7}
     assert sdk.calls[0]["model"] == "anthropic/claude-sonnet-5.5" and sdk.calls[0]["temperature"] == 0.1
     assert sdk.calls[0]["max_tokens"] == 600 and sdk.calls[0]["stream"] is True
 
@@ -63,3 +64,23 @@ def test_sdk_error_is_wrapped_and_key_never_leaks():
     with pytest.raises(LLMError) as e:
         list(c.stream([{"role": "user", "content": "hi"}]))
     assert KEY not in str(e.value) and KEY not in repr(c)
+
+
+def test_usage_is_per_call_when_requests_interleave_on_one_client():
+    class U:
+        def __init__(self, p, c): self.prompt_tokens, self.completion_tokens = p, c
+
+    class SDK:
+        def __init__(self): self.chat = self; self.completions = self
+        def create(self, **kw):
+            who = kw["messages"][0]["content"]
+            u = U(1, 2) if who == "A" else U(3, 4)
+            return iter([_Chunk("x"), _Chunk("y"), _Chunk(None, u)])
+
+    c = _client(SDK())
+    ua, ub = {}, {}
+    ga = c.stream([{"role": "user", "content": "A"}], usage=ua)
+    gb = c.stream([{"role": "user", "content": "B"}], usage=ub)
+    next(ga); next(gb)
+    list(gb); list(ga)
+    assert ua == {"prompt_tokens": 1, "completion_tokens": 2} and ub == {"prompt_tokens": 3, "completion_tokens": 4}

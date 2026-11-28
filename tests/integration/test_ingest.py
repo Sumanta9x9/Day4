@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from ragmed.config import load_settings
 from ragmed.indexing.chunk_store import ChunkStore
 from ragmed.indexing.vector_store import ChromaStore
@@ -59,3 +61,32 @@ def test_injection_scanner_flags_chunks(project_root, fake_embedder):
     flagged = [c for c in ChunkStore(project_root / s.paths.chunks_file).load().values() if c.flags]
     assert flagged and "instruction_override" in flagged[0].flags
     assert any("poison.md" in w and "injection" in w.lower() for w in rep.warnings)
+
+
+def test_embedder_failure_leaves_existing_index_untouched(project_root, fake_embedder):
+    s = load_settings()
+    first = _run(project_root, fake_embedder)
+    cpath = project_root / s.paths.chunks_file
+    before = cpath.read_bytes()
+
+    class Boom:
+        model_name = "boom"
+        def embed_documents(self, texts): raise MemoryError("out of memory")
+        def embed_query(self, t): raise MemoryError
+
+    with pytest.raises(MemoryError):
+        _run(project_root, Boom())
+    assert cpath.read_bytes() == before
+    assert ChromaStore(project_root / s.paths.chroma_dir, s.hnsw).count() == first.indexed
+
+
+def test_no_valid_files_does_not_wipe_existing_index(project_root, fake_embedder):
+    s = load_settings()
+    first = _run(project_root, fake_embedder)
+    empty_raw = project_root / "empty_raw"
+    empty_raw.mkdir()
+    (empty_raw / "scan.pdf").write_bytes(b"%PDF-1.4 x")
+    rep = ingest(empty_raw, s, fake_embedder, count_tokens=lambda t: len(t.split()), root=project_root)
+    assert rep.documents == 0 and rep.indexed == 0 and any("no documents" in w.lower() for w in rep.warnings)
+    assert ChromaStore(project_root / s.paths.chroma_dir, s.hnsw).count() == first.indexed
+    assert len(ChunkStore(project_root / s.paths.chunks_file).load()) == first.chunks

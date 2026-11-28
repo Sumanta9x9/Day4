@@ -55,6 +55,16 @@ class ChromaStore:
                 metadatas=[_metadata(c) for c in part],
             )
 
+    def replace(self, chunks: list[Chunk], vectors: np.ndarray) -> None:
+        """Upsert the new set, then delete stale ids; the collection is never dropped,
+        so existing handles stay valid and a failure never leaves it empty."""
+        if chunks:
+            self.add(chunks, vectors)
+        keep = {c.chunk_id for c in chunks}
+        stale = [i for i in self._col.get(include=[])["ids"] if i not in keep]
+        for j in range(0, len(stale), 500):
+            self._col.delete(ids=stale[j:j + 500])
+
     def search(self, vector: np.ndarray, k: int, where: dict | None = None) -> list[tuple[str, float]]:
         n = self._col.count()
         if n == 0 or k <= 0:

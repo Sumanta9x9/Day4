@@ -53,7 +53,7 @@ class Retrieval(BaseModel):
     weight_dense: float = 1.0
     weight_bm25: float = 1.0
     max_per_parent: int = 2
-    near_dup_threshold: float = 0.95
+    near_dup_threshold: float = 0.9  # word-set Jaccard similarity
 
 
 class Rerank(BaseModel):

@@ -114,10 +114,20 @@ def safety_checks(rows: list[dict]) -> dict:
             "prompt_injection_in_question": rate("prompt_injection", scan_injection)}
 
 
+def safe_call(fn):
+    """Run an optional check; a failure is recorded instead of losing the whole evaluation run."""
+    try:
+        return fn()
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def ann_check(pipe: Pipeline, rows: list[dict], k: int = 10) -> dict:
     store = pipe.retriever.store
-    ids = [i for i, c in pipe.chunks.items() if c.chunk_type not in ("parent", "boilerplate")]
-    vecs = store.get_vectors(ids)
+    vecs = store.get_vectors([i for i, c in pipe.chunks.items() if c.chunk_type not in ("parent", "boilerplate")])
+    ids = list(vecs)
+    if not rows or not ids:
+        return {"k": k, "mean_overlap_with_exact": None, "min_overlap": None, "n_vectors": len(ids), "n_queries": 0}
     mat = np.stack([vecs[i] for i in ids])
     mat = mat / np.linalg.norm(mat, axis=1, keepdims=True)
     overlaps = []
@@ -127,7 +137,8 @@ def ann_check(pipe: Pipeline, rows: list[dict], k: int = 10) -> dict:
         exact = [ids[i] for i in np.argsort(-(mat @ (q / np.linalg.norm(q))))[:k]]
         ann = [i for i, _ in store.search(q, k)]
         overlaps.append(len(set(exact) & set(ann)) / min(k, len(ids)))
-    return {"k": k, "mean_overlap_with_exact": _mean(overlaps), "min_overlap": min(overlaps), "n_vectors": len(ids)}
+    return {"k": k, "mean_overlap_with_exact": _mean(overlaps), "min_overlap": min(overlaps), "n_vectors": len(ids),
+            "n_queries": len(overlaps)}
 
 
 JUDGE_SYSTEM = ("You are a strict evaluator. Given EVIDENCE and an ANSWER, decide whether EVERY factual claim in the ANSWER "
@@ -215,15 +226,15 @@ def main(argv=None) -> int:
               "dataset_size": len(rows)}
     report.update(evaluate_retrieval(pipe, rows))
     report["safety"] = safety_checks(rows)
-    report["ann_check"] = ann_check(pipe, [r for r in rows if r["answerable"]])
-    if args.generate:
-        report["generation"] = run_generation(pipe, rows, args.judge, args.price_in, args.price_out)
-        gen = report["generation"]
-        report["wer_by_category"] = gen.get("wer_by_category", {})
+    report["ann_check"] = safe_call(lambda: ann_check(pipe, [r for r in rows if r["answerable"]]))
     out = ROOT / s.paths.eval_reports
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"eval_{time.strftime('%Y%m%d_%H%M%S')}{('_' + args.tag) if args.tag else ''}.json"
-    path.write_text(json.dumps(report, indent=2, default=float), encoding="utf-8")
+    path.write_text(json.dumps(report, indent=2, default=float), encoding="utf-8")  # saved before the paid step
+    if args.generate:
+        report["generation"] = safe_call(lambda: run_generation(pipe, rows, args.judge, args.price_in, args.price_out))
+        report["wer_by_category"] = report["generation"].get("wer_by_category", {})
+        path.write_text(json.dumps(report, indent=2, default=float), encoding="utf-8")
     print(f"{'system':16} {'n':>3} {'R@1':>6} {'R@5':>6} {'R@30':>6} {'P@5':>6} {'MRR':>6} {'nDCG@5':>7} {'hit@5':>6}")
     for name, m in report["systems"].items():
         f = lambda k: f"{m[k]:.3f}" if m.get(k) is not None else "  -  "

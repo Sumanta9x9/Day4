@@ -19,7 +19,7 @@ from .observability import Metrics, fingerprint, log_trace
 from .retrieval.bm25 import BM25Index
 from .retrieval.dedup import dedupe
 from .retrieval.hybrid import HybridRetriever
-from .retrieval.planner import QueryPlan, known_drug_names, load_synonyms, plan_query
+from .retrieval.planner import QueryPlan, known_drug_aliases, load_synonyms, plan_query
 from .safety.emergency import check_emergency, check_unsafe_request
 from .safety.pii import scrub_pii
 from .schemas import Chunk, Citation, Evidence, RetrievalHit
@@ -65,7 +65,7 @@ def _ms(t0: float) -> float:
 
 class Pipeline:
     def __init__(self, settings: Settings, chunks: dict[str, Chunk], retriever: HybridRetriever, reranker, llm,
-                 count_tokens: Callable[[str], int], synonyms: list[dict], known_drugs: set[str]):
+                 count_tokens: Callable[[str], int], synonyms: list[dict], known_drugs: dict[str, str]):
         self.settings, self.chunks, self.retriever = settings, chunks, retriever
         self.reranker, self.llm, self.count = reranker, llm, count_tokens
         self.synonyms, self.known_drugs = synonyms, known_drugs
@@ -94,7 +94,7 @@ class Pipeline:
         store = ChromaStore(root / s.paths.chroma_dir, s.hnsw)
         retriever = HybridRetriever(s, chunks, store, bm25, embedder)
         return cls(s, chunks, retriever, reranker, llm, count, load_synonyms(s.paths.synonyms),
-                   known_drug_names(list(chunks.values())))
+                   known_drug_aliases(list(chunks.values())))
 
     # ---- retrieval only (works without an LLM key) ----
     def retrieve(self, question: str, mode: str = "hybrid") -> RetrievalTrace:
@@ -114,7 +114,8 @@ class Pipeline:
         if floor is not None and trace.reranked[0][1] < floor:
             trace.abstain = "abstain_low_score"
         t = time.perf_counter()
-        top = dedupe(trace.reranked, max_per_parent=s.retrieval.max_per_parent)[: s.rerank.final_top_n]
+        top = dedupe(trace.reranked, max_per_parent=s.retrieval.max_per_parent,
+                     jaccard=s.retrieval.near_dup_threshold)[: s.rerank.final_top_n]
         trace.evidence = build_context(top, self.chunks, s.context.max_evidence_tokens, self.count)
         trace.timings["context_ms"] = _ms(t)
         return trace
@@ -176,9 +177,10 @@ class Pipeline:
                 return
 
             buf: list[str] = []
+            usage: dict = {}  # per-request: the shared client must not hold request state
             try:
                 for tok in self.llm.stream(build_messages(scrubbed, trace.evidence, notes=notes),
-                                           temperature=s.llm.temperature, max_tokens=s.llm.max_tokens):
+                                           temperature=s.llm.temperature, max_tokens=s.llm.max_tokens, usage=usage):
                     if state["ttft"] is None:
                         state["ttft"] = _ms(t0)
                         timings["llm_ttft"] = state["ttft"]
@@ -193,7 +195,7 @@ class Pipeline:
                 yield {"type": "error", "code": "llm_error", "message": str(e)}
                 return
 
-            state["usage"] = getattr(self.llm, "last_usage", (None, None))
+            state["usage"] = (usage.get("prompt_tokens"), usage.get("completion_tokens"))
             answer = "".join(buf)
             v = validate_citations(answer, trace.evidence)
             if not v.ok:

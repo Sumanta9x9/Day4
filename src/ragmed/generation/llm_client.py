@@ -21,7 +21,6 @@ class OpenRouterClient:
         self.model, self.base_url = model, base_url
         self._provider = api_key_provider
         self._factory = client_factory
-        self.last_usage: tuple[int | None, int | None] = (None, None)
 
     def __repr__(self) -> str:
         return f"OpenRouterClient(model={self.model!r}, base_url={self.base_url!r})"
@@ -36,20 +35,21 @@ class OpenRouterClient:
 
         return OpenAI(api_key=key, base_url=self.base_url, timeout=60.0, max_retries=1)
 
-    def stream(self, messages: list[dict], temperature: float = 0.1, max_tokens: int = 600) -> Iterator[str]:
+    def stream(self, messages: list[dict], temperature: float = 0.1, max_tokens: int = 600,
+               usage: dict | None = None) -> Iterator[str]:
         key = self._provider()
         if not key:
             raise MissingApiKey("OPENROUTER_API_KEY is not set; add it to .env (retrieval still works).")
-        self.last_usage = (None, None)
         try:
             client = self._make(key)
             resp = client.chat.completions.create(
                 model=self.model, messages=messages, temperature=temperature, max_tokens=max_tokens,
                 stream=True, stream_options={"include_usage": True})
             for chunk in resp:
-                usage = getattr(chunk, "usage", None)
-                if usage is not None:
-                    self.last_usage = (getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None))
+                u = getattr(chunk, "usage", None)
+                if u is not None and usage is not None:
+                    usage["prompt_tokens"] = getattr(u, "prompt_tokens", None)
+                    usage["completion_tokens"] = getattr(u, "completion_tokens", None)
                 for choice in getattr(chunk, "choices", None) or []:
                     text = getattr(choice.delta, "content", None)
                     if text:

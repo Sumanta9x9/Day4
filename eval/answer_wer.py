@@ -10,9 +10,22 @@ from pathlib import Path
 from ragmed.config import ROOT
 
 
+def latest_report_with_generation(directory: Path) -> Path | None:
+    for p in sorted(Path(directory).glob("eval_*.json"), reverse=True):
+        try:
+            if (json.loads(p.read_text()).get("generation") or {}).get("wer_by_category"):
+                return p
+        except ValueError:
+            continue
+    return None
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    path = Path(argv[0]) if argv else max((ROOT / "eval/reports").glob("eval_*.json"), key=lambda p: p.stat().st_mtime)
+    path = Path(argv[0]) if argv else latest_report_with_generation(ROOT / "eval/reports")
+    if path is None:
+        print("No eval report with generation results found (run: python -m eval.run_eval --generate)")
+        return 1
     gen = json.loads(path.read_text()).get("generation") or {}
     wers = gen.get("wer_by_category")
     if not wers:

@@ -12,6 +12,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
+from urllib.parse import urlsplit
+
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,7 +25,8 @@ from ..safety.pii import scrub_pii
 
 log = logging.getLogger("ragmed.api")
 MAX_BODY_BYTES = 32_768
-LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
+LOOPBACK = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient"}
+ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}  # Host/Origin allowlist (blocks DNS rebinding)
 CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
@@ -35,6 +38,24 @@ EDITABLE: dict[str, dict[str, tuple]] = {
     "context": {"max_evidence_tokens": (200, 8000)},
     "llm": {"temperature": (0, 1), "max_tokens": (50, 2000)},
 }
+
+
+INT_FIELDS = {"top_k_dense", "top_k_bm25", "rrf_k", "max_per_parent", "candidates", "final_top_n",
+              "max_evidence_tokens", "max_tokens"}
+NULLABLE = {"min_rerank_score"}
+
+
+def _hostname(value: str) -> str:
+    """Hostname from a Host header value ('127.0.0.1:8000', '[::1]:8000', 'localhost')."""
+    value = value.strip().lower()
+    if value.startswith("["):
+        return value[1:value.find("]")] if "]" in value else value
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def _editable_view() -> dict:
+    return {f"{g}.{k}": {"type": "int" if k in INT_FIELDS else "float", "min": lo, "max": hi, "nullable": k in NULLABLE}
+            for g, fields in EDITABLE.items() for k, (lo, hi) in fields.items()}
 
 
 class AskRequest(BaseModel):
@@ -58,7 +79,7 @@ def _sse(event: dict) -> str:
 
 def _config_view(settings: Settings) -> dict:
     return {"debug_ui": _debug(), "config_hash": settings.config_hash(),
-            "settings": settings.model_dump(exclude={"paths"})}
+            "settings": settings.model_dump(exclude={"paths"}), "editable": _editable_view()}
 
 
 def _validate_patch(patch: dict) -> dict[str, dict]:
@@ -75,7 +96,13 @@ def _validate_patch(patch: dict) -> dict[str, dict]:
             if v is None and k == "min_rerank_score":
                 clean.setdefault(group, {})[k] = None
                 continue
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (lo <= v <= hi):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise HTTPException(422, f"{group}.{k} must be a number between {lo} and {hi}.")
+            if k in INT_FIELDS:
+                if isinstance(v, float) and not v.is_integer():
+                    raise HTTPException(422, f"{group}.{k} must be a whole number.")
+                v = int(v)
+            if not (lo <= v <= hi):
                 raise HTTPException(422, f"{group}.{k} must be a number between {lo} and {hi}.")
             clean.setdefault(group, {})[k] = v
     return clean
@@ -109,9 +136,25 @@ def create_app(pipeline=None, settings: Settings | None = None, root: Path | Non
         host = request.client.host if request.client else ""
         if host not in LOOPBACK:
             return JSONResponse({"detail": "loopback only"}, status_code=403)
+        if _hostname(request.headers.get("host", "")) not in ALLOWED_HOSTS:
+            return JSONResponse({"detail": "host not allowed"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin and request.method not in ("GET", "HEAD", "OPTIONS") \
+                and (urlsplit(origin).hostname or "").lower() not in ALLOWED_HOSTS:
+            return JSONResponse({"detail": "origin not allowed"}, status_code=403)
         if request.url.path.startswith("/api/"):
-            if int(request.headers.get("content-length") or 0) > MAX_BODY_BYTES:
-                return JSONResponse({"detail": "request too large"}, status_code=413)
+            declared = request.headers.get("content-length")
+            if declared is not None:
+                try:
+                    size = int(declared)
+                except ValueError:
+                    size = -1
+                if size < 0:
+                    return JSONResponse({"detail": "invalid content-length"}, status_code=400)
+                if size > MAX_BODY_BYTES:
+                    return JSONResponse({"detail": "request too large"}, status_code=413)
+            elif request.method in ("POST", "PUT", "PATCH") and "chunked" in request.headers.get("transfer-encoding", "").lower():
+                return JSONResponse({"detail": "content-length required"}, status_code=411)
             now = time.time()
             with lock:
                 q = hits[host]

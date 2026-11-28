@@ -42,3 +42,22 @@ def test_csv_one_block_per_row_with_row_number(tmp_path):
     assert [b.kind for b in blocks] == ["csv_row", "csv_row"]
     assert blocks[0].row == 1 and blocks[1].row == 2
     assert blocks[0].text == "drug_a: warfarin | drug_b: ibuprofen | severity: major"
+
+
+def test_lines_starting_with_hash_that_are_not_headings_do_not_hang():
+    import signal
+
+    from ragmed.ingestion.loaders import parse_markdown
+
+    def _timeout(*_):
+        raise TimeoutError("parse_markdown hung")
+
+    signal.signal(signal.SIGALRM, _timeout)
+    signal.alarm(5)
+    try:
+        blocks = parse_markdown("hello\n\n#1 priority\n#tag here\n####### seven\n\n## 3 Real heading\n\nbody text\n", "x.md")
+    finally:
+        signal.alarm(0)
+    text = " ".join(b.text for b in blocks)
+    assert "#1 priority" in text and "#tag here" in text and "####### seven" in text
+    assert [b.heading for b in blocks if b.kind == "heading"] == ["Real heading"]
